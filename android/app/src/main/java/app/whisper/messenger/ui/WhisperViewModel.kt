@@ -121,6 +121,9 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
     private val _selectedChatJid = MutableStateFlow<String?>(null)
     val selectedChatJid: StateFlow<String?> = _selectedChatJid.asStateFlow()
 
+    private val _openingUnreadByChat = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val openingUnreadByChat: StateFlow<Map<String, Int>> = _openingUnreadByChat.asStateFlow()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val activeMessages: StateFlow<List<MessageEntity>> = _selectedChatJid
         .flatMapLatest { jid ->
@@ -367,7 +370,9 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                     lastMessageAt = now,
                     lastFromMe = true,
                     lastStatus = "pending",
-                    unreadCount = 0
+                    unreadCount = 0,
+                    lastScrollMessageId = "",
+                    lastScrollOffsetPx = 0
                 )
             )
             if (WhisperNative.ensureLoaded()) {
@@ -403,6 +408,10 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         _selectedChatJid.value = chatJid
         WhisperEngineHub.setActiveChat(chatJid)
         viewModelScope.launch(Dispatchers.IO) {
+            val currentUnread = chatDao.getByJid(chatJid)?.unreadCount ?: 0
+            if (currentUnread > 0 && !_openingUnreadByChat.value.containsKey(chatJid)) {
+                _openingUnreadByChat.value = _openingUnreadByChat.value + (chatJid to currentUnread)
+            }
             chatDao.clearUnread(chatJid)
             if (chatJid.endsWith("@newsletter")) return@launch
             val unreadIds = messageDao.getUnreadIncomingIds(chatJid)
@@ -412,6 +421,12 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                 WhisperNative.nativeMarkRead(chatJid, sender, JSONArray(unreadIds).toString())
                 messageDao.updateStatuses(chatJid, unreadIds, "read")
             }
+        }
+    }
+
+    fun saveChatScrollPosition(chatJid: String, messageId: String, offsetPx: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            chatDao.updateScrollPosition(chatJid, messageId, offsetPx)
         }
     }
 
@@ -443,6 +458,10 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeChat() {
+        val prev = _selectedChatJid.value
+        if (prev != null) {
+            _openingUnreadByChat.value = _openingUnreadByChat.value - prev
+        }
         _selectedChatJid.value = null
         WhisperEngineHub.setActiveChat(null)
     }
@@ -509,7 +528,9 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                     lastMessageAt = now,
                     lastFromMe = true,
                     lastStatus = "pending",
-                    unreadCount = 0
+                    unreadCount = 0,
+                    lastScrollMessageId = "",
+                    lastScrollOffsetPx = 0
                 )
             )
             WhisperNative.nativeSendText(chatJid, localId, text)

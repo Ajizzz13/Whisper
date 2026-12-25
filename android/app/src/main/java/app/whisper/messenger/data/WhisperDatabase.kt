@@ -11,6 +11,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import app.whisper.messenger.bridge.formatJidLabel
 import kotlinx.coroutines.flow.Flow
 
@@ -39,7 +41,9 @@ data class ChatEntity(
     val lastMessageAt: Long,
     val lastFromMe: Boolean,
     val lastStatus: String,
-    val unreadCount: Int
+    val unreadCount: Int,
+    val lastScrollMessageId: String = "",
+    val lastScrollOffsetPx: Int = 0
 )
 
 @Entity(
@@ -138,6 +142,9 @@ interface ChatDao {
 
     @Query("UPDATE chats SET subtitle = :subtitle WHERE jid = :jid")
     suspend fun updateSubtitle(jid: String, subtitle: String)
+
+    @Query("UPDATE chats SET lastScrollMessageId = :messageId, lastScrollOffsetPx = :offsetPx WHERE jid = :jid")
+    suspend fun updateScrollPosition(jid: String, messageId: String, offsetPx: Int)
 
     @Query("DELETE FROM chats")
     suspend fun clearAll()
@@ -256,7 +263,7 @@ interface StoryDao {
         MessageEntity::class,
         StoryEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class WhisperDatabase : RoomDatabase() {
@@ -270,13 +277,24 @@ abstract class WhisperDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: WhisperDatabase? = null
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chats ADD COLUMN lastScrollMessageId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE chats ADD COLUMN lastScrollOffsetPx INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): WhisperDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     WhisperDatabase::class.java,
                     "whisper_local.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_3_4)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

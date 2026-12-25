@@ -168,16 +168,15 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: Decode optional release keystore
+      - name: Decode optional signing keystore
         id: keystore
-        if: steps.cfg.outputs.build_type == 'release'
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.WHISPER_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/whisper-release.jks"
-            echo "path=${RUNNER_TEMP}/whisper-release.jks" >> "$GITHUB_OUTPUT"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/whisper-signing.jks"
+            echo "path=${RUNNER_TEMP}/whisper-signing.jks" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build Android APK

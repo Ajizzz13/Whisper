@@ -1,5 +1,23 @@
 package app.whisper.messenger.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,6 +77,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +115,8 @@ private data class HomeTab(
     val iconRes: Int,
     val isUpdatesTab: Boolean
 )
+
+private val ListSmoothEasing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
 
 private val HOME_TABS = listOf(
     HomeTab("Chat", R.drawable.ic_tab_chat, isUpdatesTab = false),
@@ -439,29 +460,39 @@ fun ChatListScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (engine.phase == ConnectionPhase.DISCONNECTED || engine.phase == ConnectionPhase.ERROR) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.surface)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = engine.statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.secondaryInk,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = onReconnect) {
-                        Text("Hubungkan Ulang")
+            AnimatedVisibility(
+                visible = engine.phase == ConnectionPhase.DISCONNECTED || engine.phase == ConnectionPhase.ERROR,
+                enter = expandVertically(tween(200, easing = ListSmoothEasing)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180, easing = ListSmoothEasing)) + fadeOut(tween(140))
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surface)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = engine.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.secondaryInk,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onReconnect) {
+                            Text("Hubungkan Ulang")
+                        }
                     }
+                    HorizontalDivider(color = colors.divider)
                 }
-                HorizontalDivider(color = colors.divider)
             }
 
-            if (!engine.statusNotice.isNullOrBlank()) {
+            AnimatedVisibility(
+                visible = !engine.statusNotice.isNullOrBlank(),
+                enter = expandVertically(tween(200, easing = ListSmoothEasing)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180, easing = ListSmoothEasing)) + fadeOut(tween(140))
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -471,7 +502,7 @@ fun ChatListScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = engine.statusNotice,
+                        text = engine.statusNotice.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.primaryInk,
                         modifier = Modifier.weight(1f)
@@ -482,129 +513,91 @@ fun ChatListScreen(
                 }
             }
 
-            if (isUpdatesTab) {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    if (searchQuery.isBlank()) {
-                        item(key = "stories_section") {
-                            StoriesStripSection(
-                                storyGroups = storyGroups,
-                                onAddStatus = { showCreateStatus = true },
-                                onOpenGroup = { group -> activeStoryGroup = group },
-                                onRequestAvatar = { jid ->
-                                    onRequestAvatar(jid, ChatCategory.DIRECT, false)
-                                }
-                            )
-                            HorizontalDivider(color = colors.divider)
+            AnimatedContent(
+                targetState = isUpdatesTab,
+                transitionSpec = {
+                    val direction = if (targetState) 1 else -1
+                    (slideInHorizontally(
+                        animationSpec = tween(220, easing = ListSmoothEasing),
+                        initialOffsetX = { w -> direction * (w / 6) }
+                    ) + fadeIn(tween(180, easing = ListSmoothEasing))) togetherWith (
+                        slideOutHorizontally(
+                            animationSpec = tween(200, easing = ListSmoothEasing),
+                            targetOffsetX = { w -> -direction * (w / 6) }
+                        ) + fadeOut(tween(140, easing = ListSmoothEasing))
+                    )
+                },
+                label = "whisper_tab_transition"
+            ) { updatesMode ->
+                if (updatesMode) {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        if (searchQuery.isBlank()) {
+                            item(key = "stories_section", contentType = "stories") {
+                                StoriesStripSection(
+                                    storyGroups = storyGroups,
+                                    onAddStatus = { showCreateStatus = true },
+                                    onOpenGroup = { group -> activeStoryGroup = group },
+                                    onRequestAvatar = { jid ->
+                                        onRequestAvatar(jid, ChatCategory.DIRECT, false)
+                                    }
+                                )
+                                HorizontalDivider(color = colors.divider)
+                            }
                         }
-                    }
 
-                    item(key = "channels_header") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Saluran",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.primaryInk
-                            )
-                            if (filteredChannels.isNotEmpty()) {
-                                TextButton(
-                                    onClick = onSyncMetadata,
-                                    enabled = !syncingMetadata
-                                ) {
-                                    Text(if (syncingMetadata) "Menyinkronkan..." else "Segarkan")
+                        item(key = "channels_header", contentType = "header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Saluran",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primaryInk
+                                )
+                                if (filteredChannels.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = onSyncMetadata,
+                                        enabled = !syncingMetadata
+                                    ) {
+                                        Text(if (syncingMetadata) "Menyinkronkan..." else "Segarkan")
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if (filteredChannels.isEmpty()) {
-                        item(key = "channels_empty") {
-                            EmptyChannelsInline(
-                                hasSearch = searchQuery.isNotBlank(),
-                                syncingMetadata = syncingMetadata,
-                                onSyncMetadata = onSyncMetadata
-                            )
-                        }
-                    } else {
-                        items(filteredChannels, key = { it.jid }) { channel ->
-                            ChatRow(
-                                chat = channel,
-                                presence = null,
-                                onRequestAvatar = { },
-                                onClick = { onOpenChat(channel.jid) }
-                            )
-                            HorizontalDivider(
-                                color = colors.divider,
-                                modifier = Modifier.padding(start = 76.dp)
-                            )
-                        }
-                    }
-                    item { Spacer(modifier = Modifier.height(80.dp)) }
-                }
-            } else {
-                if (unifiedFeed.isEmpty()) {
-                    EmptyTabState(
-                        hasSearch = searchQuery.isNotBlank(),
-                        onStartNewChat = { showContactsSheet = true }
-                    )
-                } else {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(unifiedFeed, key = { it.key }) { item ->
-                            when (item) {
-                                is ChatFeedItem.Single -> {
-                                    LaunchedEffect(item.chat.jid, lidToPn[item.chat.jid]) {
-                                        if (item.chat.category == ChatCategory.DIRECT &&
-                                            item.chat.jid.endsWith("@lid") &&
-                                            lidToPn[item.chat.jid] == null
-                                        ) {
-                                            onRequestResolveLid(item.chat.jid)
-                                        }
-                                    }
-                                    val avatarTarget = if (item.chat.category == ChatCategory.DIRECT) {
-                                        ContactResolver.resolvePnJid(item.chat.jid, lidToPn)
-                                    } else {
-                                        item.chat.jid
-                                    }
+                        if (filteredChannels.isEmpty()) {
+                            item(key = "channels_empty", contentType = "empty") {
+                                EmptyChannelsInline(
+                                    hasSearch = searchQuery.isNotBlank(),
+                                    syncingMetadata = syncingMetadata,
+                                    onSyncMetadata = onSyncMetadata
+                                )
+                            }
+                        } else {
+                            items(
+                                items = filteredChannels,
+                                key = { it.jid },
+                                contentType = { "channel_row" }
+                            ) { channel ->
+                                Column(
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(160, easing = ListSmoothEasing),
+                                        placementSpec = spring(
+                                            dampingRatio = 0.9f,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                ) {
                                     ChatRow(
-                                        chat = item.chat,
-                                        presence = engine.presenceByChat[item.chat.jid],
-                                        onRequestAvatar = {
-                                            onRequestAvatar(
-                                                avatarTarget,
-                                                item.chat.category,
-                                                item.chat.isCommunityParent
-                                            )
-                                        },
-                                        onClick = { onOpenChat(item.chat.jid) }
-                                    )
-                                    HorizontalDivider(
-                                        color = colors.divider,
-                                        modifier = Modifier.padding(start = 76.dp)
-                                    )
-                                }
-                                is ChatFeedItem.CommunityGroup -> {
-                                    val isCollapsed = searchQuery.isBlank() &&
-                                        (collapsedCommunities[item.parent.jid] == true)
-                                    CommunityBlock(
-                                        parent = item.parent,
-                                        subgroups = item.subgroups,
-                                        expanded = !isCollapsed,
-                                        presenceByChat = engine.presenceByChat,
-                                        onToggleExpand = {
-                                            if (item.subgroups.isNotEmpty()) {
-                                                collapsedCommunities[item.parent.jid] = !isCollapsed
-                                            } else {
-                                                onOpenChat(item.parent.jid)
-                                            }
-                                        },
-                                        onOpenChat = onOpenChat,
-                                        onRequestAvatar = onRequestAvatar
+                                        chat = channel,
+                                        presence = null,
+                                        onRequestAvatar = { },
+                                        onClick = { onOpenChat(channel.jid) }
                                     )
                                     HorizontalDivider(
                                         color = colors.divider,
@@ -614,6 +607,91 @@ fun ChatListScreen(
                             }
                         }
                         item { Spacer(modifier = Modifier.height(80.dp)) }
+                    }
+                } else {
+                    if (unifiedFeed.isEmpty()) {
+                        EmptyTabState(
+                            hasSearch = searchQuery.isNotBlank(),
+                            onStartNewChat = { showContactsSheet = true }
+                        )
+                    } else {
+                        LazyColumn(modifier = Modifier.fillMaxSize()) {
+                            items(
+                                items = unifiedFeed,
+                                key = { it.key },
+                                contentType = { item ->
+                                    if (item is ChatFeedItem.CommunityGroup) "community_block" else "chat_row"
+                                }
+                            ) { item ->
+                                Column(
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(160, easing = ListSmoothEasing),
+                                        placementSpec = spring(
+                                            dampingRatio = 0.9f,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                ) {
+                                    when (item) {
+                                        is ChatFeedItem.Single -> {
+                                            LaunchedEffect(item.chat.jid, lidToPn[item.chat.jid]) {
+                                                if (item.chat.category == ChatCategory.DIRECT &&
+                                                    item.chat.jid.endsWith("@lid") &&
+                                                    lidToPn[item.chat.jid] == null
+                                                ) {
+                                                    onRequestResolveLid(item.chat.jid)
+                                                }
+                                            }
+                                            val avatarTarget = if (item.chat.category == ChatCategory.DIRECT) {
+                                                ContactResolver.resolvePnJid(item.chat.jid, lidToPn)
+                                            } else {
+                                                item.chat.jid
+                                            }
+                                            ChatRow(
+                                                chat = item.chat,
+                                                presence = engine.presenceByChat[item.chat.jid],
+                                                onRequestAvatar = {
+                                                    onRequestAvatar(
+                                                        avatarTarget,
+                                                        item.chat.category,
+                                                        item.chat.isCommunityParent
+                                                    )
+                                                },
+                                                onClick = { onOpenChat(item.chat.jid) }
+                                            )
+                                            HorizontalDivider(
+                                                color = colors.divider,
+                                                modifier = Modifier.padding(start = 76.dp)
+                                            )
+                                        }
+                                        is ChatFeedItem.CommunityGroup -> {
+                                            val isCollapsed = searchQuery.isBlank() &&
+                                                (collapsedCommunities[item.parent.jid] == true)
+                                            CommunityBlock(
+                                                parent = item.parent,
+                                                subgroups = item.subgroups,
+                                                expanded = !isCollapsed,
+                                                presenceByChat = engine.presenceByChat,
+                                                onToggleExpand = {
+                                                    if (item.subgroups.isNotEmpty()) {
+                                                        collapsedCommunities[item.parent.jid] = !isCollapsed
+                                                    } else {
+                                                        onOpenChat(item.parent.jid)
+                                                    }
+                                                },
+                                                onOpenChat = onOpenChat,
+                                                onRequestAvatar = onRequestAvatar
+                                            )
+                                            HorizontalDivider(
+                                                color = colors.divider,
+                                                modifier = Modifier.padding(start = 76.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            item { Spacer(modifier = Modifier.height(80.dp)) }
+                        }
                     }
                 }
             }
@@ -1263,6 +1341,11 @@ private fun CommunityBlock(
 ) {
     val colors = LocalWhisperColors.current
     val totalUnread = parent.unreadCount + subgroups.sumOf { it.unreadCount }
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(220, easing = ListSmoothEasing),
+        label = "community_chevron_rotation"
+    )
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1302,12 +1385,23 @@ private fun CommunityBlock(
                         Spacer(modifier = Modifier.width(8.dp))
                         UnreadPill(count = totalUnread)
                     }
+                    if (subgroups.isNotEmpty()) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            painter = painterResource(R.drawable.ic_arrow_down),
+                            contentDescription = if (expanded) "Sembunyikan grup komunitas" else "Tampilkan grup komunitas",
+                            tint = colors.secondaryInk,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .rotate(chevronAngle)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 val metaText = when {
                     subgroups.isEmpty() -> parent.subtitle.ifBlank { "Komunitas" }
-                    expanded -> "Komunitas · ${subgroups.size} grup (ketuk untuk sembunyikan)"
-                    else -> "Komunitas · ${subgroups.size} grup (ketuk untuk lihat)"
+                    expanded -> "Komunitas · ${subgroups.size} grup"
+                    else -> "Komunitas · ${subgroups.size} grup"
                 }
                 Text(
                     text = metaText,
@@ -1319,108 +1413,114 @@ private fun CommunityBlock(
             }
         }
 
-        if (expanded && subgroups.isNotEmpty()) {
-            subgroups.forEachIndexed { idx, subgroup ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) { onOpenChat(subgroup.jid) }
-                        .padding(start = 38.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
+        AnimatedVisibility(
+            visible = expanded && subgroups.isNotEmpty(),
+            enter = expandVertically(tween(220, easing = ListSmoothEasing)) + fadeIn(tween(180)),
+            exit = shrinkVertically(tween(180, easing = ListSmoothEasing)) + fadeOut(tween(140))
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                subgroups.forEachIndexed { idx, subgroup ->
+                    Row(
                         modifier = Modifier
-                            .width(2.dp)
-                            .height(36.dp)
-                            .background(colors.divider)
-                    )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    AvatarImage(
-                        url = subgroup.avatarUrl,
-                        label = subgroup.displayName,
-                        shape = RoundedCornerShape(10.dp),
-                        textSize = 14.sp,
-                        onMissingUrl = {
-                            onRequestAvatar(subgroup.jid, ChatCategory.COMMUNITY, false)
-                        },
-                        modifier = Modifier.size(40.dp)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = subgroup.displayName,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 15.sp,
-                                color = colors.primaryInk,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = formatTimestamp(subgroup.lastMessageAt),
-                                style = TextStyle(
-                                    fontSize = 12.sp,
-                                    color = if (subgroup.unreadCount > 0) {
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) { onOpenChat(subgroup.jid) }
+                            .padding(start = 38.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .height(36.dp)
+                                .background(colors.divider)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        AvatarImage(
+                            url = subgroup.avatarUrl,
+                            label = subgroup.displayName,
+                            shape = RoundedCornerShape(10.dp),
+                            textSize = 14.sp,
+                            onMissingUrl = {
+                                onRequestAvatar(subgroup.jid, ChatCategory.COMMUNITY, false)
+                            },
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = subgroup.displayName,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 15.sp,
+                                    color = colors.primaryInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = formatTimestamp(subgroup.lastMessageAt),
+                                    style = TextStyle(
+                                        fontSize = 12.sp,
+                                        color = if (subgroup.unreadCount > 0) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            colors.secondaryInk
+                                        },
+                                        fontFeatureSettings = "tnum"
+                                    )
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            val presence = presenceByChat[subgroup.jid]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (presence == null && subgroup.lastFromMe && subgroup.lastMessage.isNotEmpty()) {
+                                    StatusTick(status = subgroup.lastStatus)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                }
+                                val preview = when (presence) {
+                                    "typing" -> "sedang mengetik..."
+                                    "recording" -> "merekam pesan suara..."
+                                    else -> when {
+                                        subgroup.lastMessage.isNotEmpty() -> subgroup.lastMessage
+                                        subgroup.isAnnouncement -> "Pengumuman komunitas"
+                                        else -> "Belum ada pesan"
+                                    }
+                                }
+                                Text(
+                                    text = preview,
+                                    fontSize = 13.sp,
+                                    color = if (presence != null) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         colors.secondaryInk
                                     },
-                                    fontFeatureSettings = "tnum"
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        val presence = presenceByChat[subgroup.jid]
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (presence == null && subgroup.lastFromMe && subgroup.lastMessage.isNotEmpty()) {
-                                StatusTick(status = subgroup.lastStatus)
-                                Spacer(modifier = Modifier.width(4.dp))
-                            }
-                            val preview = when (presence) {
-                                "typing" -> "sedang mengetik..."
-                                "recording" -> "merekam pesan suara..."
-                                else -> when {
-                                    subgroup.lastMessage.isNotEmpty() -> subgroup.lastMessage
-                                    subgroup.isAnnouncement -> "Pengumuman komunitas"
-                                    else -> "Belum ada pesan"
+                                if (subgroup.unreadCount > 0) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    UnreadPill(count = subgroup.unreadCount)
                                 }
-                            }
-                            Text(
-                                text = preview,
-                                fontSize = 13.sp,
-                                color = if (presence != null) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    colors.secondaryInk
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (subgroup.unreadCount > 0) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                UnreadPill(count = subgroup.unreadCount)
                             }
                         }
                     }
+                    if (idx < subgroups.lastIndex) {
+                        HorizontalDivider(
+                            color = colors.divider.copy(alpha = 0.65f),
+                            modifier = Modifier.padding(start = 106.dp, end = 16.dp)
+                        )
+                    }
                 }
-                if (idx < subgroups.lastIndex) {
-                    HorizontalDivider(
-                        color = colors.divider.copy(alpha = 0.65f),
-                        modifier = Modifier.padding(start = 106.dp, end = 16.dp)
-                    )
-                }
+                Spacer(modifier = Modifier.height(4.dp))
             }
-            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 }
@@ -1793,6 +1893,11 @@ private fun SettingsSheetContent(
     onLogout: () -> Unit
 ) {
     val colors = LocalWhisperColors.current
+    val context = LocalContext.current
+    val isBatteryUnrestricted = remember {
+        val pm = context.getSystemService(PowerManager::class.java)
+        pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1812,6 +1917,45 @@ private fun SettingsSheetContent(
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.secondaryInk
             )
+        }
+
+        HorizontalDivider(color = colors.divider)
+
+        Text(
+            text = "Notifikasi & Latar Belakang",
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.primaryInk
+        )
+        Text(
+            text = if (isBatteryUnrestricted) {
+                "Koneksi latar belakang diizinkan tanpa pembatasan baterai."
+            } else {
+                "WhatsApp resmi memakai push FCM dari Meta yang tidak tersedia untuk klien tidak resmi. Izinkan koneksi latar belakang agar notifikasi tetap masuk saat layar mati."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.secondaryInk
+        )
+        if (!isBatteryUnrestricted) {
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        context.startActivity(intent)
+                    }.onFailure {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Izinkan Aktivitas Latar Belakang")
+            }
         }
 
         HorizontalDivider(color = colors.divider)

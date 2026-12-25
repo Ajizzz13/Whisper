@@ -29,10 +29,34 @@ android {
         resourceConfigurations += listOf("id", "in", "en")
     }
 
+    val keystorePath = System.getenv("WHISPER_KEYSTORE_PATH")
+    val keystorePass = System.getenv("WHISPER_KEYSTORE_PASSWORD")
+    val keyAliasName = System.getenv("WHISPER_KEY_ALIAS")
+    val keyPass = System.getenv("WHISPER_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: keystorePass
+    val fixedSigning = if (
+        !keystorePath.isNullOrBlank() &&
+        !keystorePass.isNullOrBlank() &&
+        !keyAliasName.isNullOrBlank() &&
+        !keyPass.isNullOrBlank() &&
+        file(keystorePath).exists()
+    ) {
+        signingConfigs.create("whisperFixed") {
+            storeFile = file(keystorePath)
+            storePassword = keystorePass
+            keyAlias = keyAliasName
+            keyPassword = keyPass
+        }
+    } else {
+        null
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             isMinifyEnabled = false
+            if (fixedSigning != null) {
+                signingConfig = fixedSigning
+            }
         }
         release {
             isMinifyEnabled = true
@@ -41,17 +65,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val keystorePath = System.getenv("WHISPER_KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank()) {
-                signingConfig = signingConfigs.create("whisperRelease") {
-                    storeFile = file(keystorePath)
-                    storePassword = System.getenv("WHISPER_KEYSTORE_PASSWORD")
-                    keyAlias = System.getenv("WHISPER_KEY_ALIAS")
-                    keyPassword = System.getenv("WHISPER_KEY_PASSWORD")
-                }
-            } else {
-                signingConfig = signingConfigs.getByName("debug")
-            }
+            signingConfig = fixedSigning ?: signingConfigs.getByName("debug")
         }
     }
 

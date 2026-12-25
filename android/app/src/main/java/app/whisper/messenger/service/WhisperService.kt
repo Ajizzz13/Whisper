@@ -7,6 +7,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -34,8 +38,10 @@ import app.whisper.messenger.data.MessageEntity
 import app.whisper.messenger.data.StoryEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,12 +120,70 @@ class WhisperService : Service(), WhisperCallback {
     private val requestedAvatars = ConcurrentHashMap.newKeySet<String>()
     private val requestedLids = ConcurrentHashMap.newKeySet<String>()
     private var started = false
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var reconnectJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         startForegroundCompat("Menghubungkan WhatsApp")
+        registerNetworkMonitor()
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!started) return
+                val phase = WhisperEngineHub.state.value.phase
+                val sessionDb = File(filesDir, "wa_session/whatsapp.db")
+                if ((phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.ERROR) &&
+                    sessionDb.exists()
+                ) {
+                    reconnectJob?.cancel()
+                    reconnectJob = scope.launch {
+                        // Debounce quick Wi-Fi <-> cellular handoffs before restarting the socket.
+                        delay(1_500)
+                        val cur = WhisperEngineHub.state.value.phase
+                        if (cur == ConnectionPhase.DISCONNECTED || cur == ConnectionPhase.ERROR) {
+                            bootNativeEngine()
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (!hasValidatedInternet()) {
+                    WhisperEngineHub.updateState {
+                        if (it.phase == ConnectionPhase.CONNECTED || it.phase == ConnectionPhase.CONNECTING) {
+                            it.copy(
+                                phase = ConnectionPhase.DISCONNECTED,
+                                statusMessage = "Menunggu koneksi internet latar belakang",
+                                historySyncing = false
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                    updateForegroundNotification("Menunggu jaringan")
+                }
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(request, cb) }
+    }
+
+    private fun hasValidatedInternet(): Boolean {
+        val cm = connectivityManager ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -457,7 +521,9 @@ class WhisperService : Service(), WhisperCallback {
                         lastMessageAt = lastTimestamp,
                         lastFromMe = if (isNewest) event.isFromMe else (existing?.lastFromMe ?: false),
                         lastStatus = if (isNewest) status else existing?.lastStatus.orEmpty(),
-                        unreadCount = unread
+                        unreadCount = unread,
+                        lastScrollMessageId = existing?.lastScrollMessageId.orEmpty(),
+                        lastScrollOffsetPx = existing?.lastScrollOffsetPx ?: 0
                     )
                 )
 
@@ -650,7 +716,9 @@ class WhisperService : Service(), WhisperCallback {
                             lastMessageAt = existing?.lastMessageAt ?: 0L,
                             lastFromMe = existing?.lastFromMe ?: false,
                             lastStatus = existing?.lastStatus.orEmpty(),
-                            unreadCount = existing?.unreadCount ?: 0
+                            unreadCount = existing?.unreadCount ?: 0,
+                            lastScrollMessageId = existing?.lastScrollMessageId.orEmpty(),
+                            lastScrollOffsetPx = existing?.lastScrollOffsetPx ?: 0
                         )
                     )
                     if (avatarUrl.isBlank() && fetchCount < 40) {
@@ -689,7 +757,9 @@ class WhisperService : Service(), WhisperCallback {
                         lastMessageAt = existing?.lastMessageAt ?: 0L,
                         lastFromMe = false,
                         lastStatus = "",
-                        unreadCount = existing?.unreadCount ?: 0
+                        unreadCount = existing?.unreadCount ?: 0,
+                        lastScrollMessageId = existing?.lastScrollMessageId.orEmpty(),
+                        lastScrollOffsetPx = existing?.lastScrollOffsetPx ?: 0
                     )
                 }
                 if (upserts.isNotEmpty()) {
@@ -773,7 +843,9 @@ class WhisperService : Service(), WhisperCallback {
                             lastMessageAt = maxOf(item.lastMsgAt, existing?.lastMessageAt ?: 0L),
                             lastFromMe = existing?.lastFromMe ?: false,
                             lastStatus = existing?.lastStatus.orEmpty(),
-                            unreadCount = maxOf(item.unreadCount, existing?.unreadCount ?: 0)
+                            unreadCount = maxOf(item.unreadCount, existing?.unreadCount ?: 0),
+                            lastScrollMessageId = existing?.lastScrollMessageId.orEmpty(),
+                            lastScrollOffsetPx = existing?.lastScrollOffsetPx ?: 0
                         )
                     )
                     if (avatarUrl.isBlank() && category != ChatCategory.CHANNEL && fetchCount < 30) {
@@ -944,6 +1016,10 @@ class WhisperService : Service(), WhisperCallback {
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(pending)
             .build()
     }
@@ -970,6 +1046,10 @@ class WhisperService : Service(), WhisperCallback {
     }
 
     override fun onDestroy() {
+        reconnectJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
         scope.cancel()
         super.onDestroy()
     }

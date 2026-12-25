@@ -2,11 +2,25 @@ package app.whisper.messenger.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,15 +48,22 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,11 +87,16 @@ import app.whisper.messenger.ui.components.AvatarImage
 import app.whisper.messenger.ui.components.LocalMediaImage
 import app.whisper.messenger.ui.components.openLocalMediaExternally
 import app.whisper.messenger.ui.theme.LocalWhisperColors
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val SmoothCurve = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,6 +110,9 @@ fun ChatScreen(
     presence: String?,
     connectionPhase: ConnectionPhase,
     messages: List<MessageEntity>,
+    initialScrollMessageId: String,
+    initialScrollOffsetPx: Int,
+    initialUnreadCount: Int,
     contactsByJid: Map<String, ContactEntity>,
     lidToPn: Map<String, String>,
     downloadingMediaIds: Set<String>,
@@ -91,6 +120,7 @@ fun ChatScreen(
     onBack: () -> Unit,
     onRequestAvatar: (jid: String, category: String, isCommunityParent: Boolean) -> Unit,
     onRequestResolveLid: (String) -> Unit,
+    onSaveScrollPosition: (messageId: String, offsetPx: Int) -> Unit,
     onSend: (String) -> Unit,
     onSendMedia: (uri: android.net.Uri, kind: String, caption: String) -> Unit,
     onDownloadMedia: (MessageEntity) -> Unit,
@@ -98,15 +128,45 @@ fun ChatScreen(
 ) {
     val context = LocalContext.current
     val colors = LocalWhisperColors.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
     var showAttachSheet by remember { mutableStateOf(false) }
     var pendingAttachKind by remember { mutableStateOf("image") }
 
+    var restoredForJid by remember(chatJid) { mutableStateOf(false) }
+    var lastObservedSize by remember(chatJid) { mutableIntStateOf(0) }
+    var newMessagesWhileUp by remember(chatJid) { mutableIntStateOf(0) }
+    val firstUnreadDividerIndex = remember(chatJid, initialScrollMessageId, initialUnreadCount) {
+        if (initialScrollMessageId.isBlank() && initialUnreadCount > 0) {
+            initialUnreadCount
+        } else {
+            0
+        }
+    }
+
+    val latestMessages by rememberUpdatedState(messages)
+    val latestSaveScroll by rememberUpdatedState(onSaveScrollPosition)
+
     val isChannel = category == ChatCategory.CHANNEL || chatJid.endsWith("@newsletter")
     val isGroupLike = category == ChatCategory.GROUP ||
         category == ChatCategory.COMMUNITY ||
         chatJid.endsWith("@g.us")
+
+    val isAtBottom by remember {
+        derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            lastVisible.index >= total - 1
+        }
+    }
+
+    val showScrollToBottom by remember {
+        derivedStateOf {
+            restoredForJid && messages.isNotEmpty() && !isAtBottom
+        }
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -126,9 +186,90 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    // Restore exact saved scroll position once messages load; never blindly jump to the bottom.
+    LaunchedEffect(chatJid, messages.size) {
+        if (messages.isEmpty()) return@LaunchedEffect
+
+        if (!restoredForJid) {
+            val savedIdx = if (initialScrollMessageId.isNotBlank()) {
+                messages.indexOfFirst { it.id == initialScrollMessageId }
+            } else {
+                -1
+            }
+            when {
+                savedIdx >= 0 -> {
+                    listState.scrollToItem(savedIdx, initialScrollOffsetPx.coerceAtLeast(0))
+                }
+                initialUnreadCount > 0 -> {
+                    val unreadIdx = (messages.size - initialUnreadCount).coerceIn(0, messages.lastIndex)
+                    listState.scrollToItem(unreadIdx, 0)
+                }
+                else -> {
+                    listState.scrollToItem(messages.lastIndex)
+                }
+            }
+            lastObservedSize = messages.size
+            restoredForJid = true
+            return@LaunchedEffect
+        }
+
+        if (messages.size > lastObservedSize) {
+            val addedCount = messages.size - lastObservedSize
+            val newest = messages.last()
+            lastObservedSize = messages.size
+            if (newest.isFromMe || isAtBottom) {
+                newMessagesWhileUp = 0
+                if (messages.lastIndex - (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) > 25) {
+                    listState.scrollToItem((messages.lastIndex - 15).coerceAtLeast(0))
+                }
+                listState.animateScrollToItem(messages.lastIndex)
+            } else {
+                newMessagesWhileUp += addedCount
+            }
+        } else {
+            lastObservedSize = messages.size
+        }
+    }
+
+    LaunchedEffect(isAtBottom) {
+        if (isAtBottom && newMessagesWhileUp > 0) {
+            newMessagesWhileUp = 0
+        }
+    }
+
+    // Save current scroll anchor smoothly whenever scrolling settles.
+    LaunchedEffect(chatJid, restoredForJid) {
+        if (!restoredForJid) return@LaunchedEffect
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collectLatest { scrolling ->
+                if (!scrolling && latestMessages.isNotEmpty()) {
+                    val total = listState.layoutInfo.totalItemsCount
+                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: (total - 1)
+                    if (lastVisible >= total - 1) {
+                        latestSaveScroll("", 0)
+                    } else {
+                        val idx = listState.firstVisibleItemIndex.coerceIn(0, latestMessages.lastIndex)
+                        val offset = listState.firstVisibleItemScrollOffset.coerceAtLeast(0)
+                        latestSaveScroll(latestMessages[idx].id, offset)
+                    }
+                }
+            }
+    }
+
+    DisposableEffect(chatJid) {
+        onDispose {
+            if (restoredForJid && latestMessages.isNotEmpty()) {
+                val total = listState.layoutInfo.totalItemsCount
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: (total - 1)
+                if (lastVisible >= total - 1) {
+                    latestSaveScroll("", 0)
+                } else {
+                    val idx = listState.firstVisibleItemIndex.coerceIn(0, latestMessages.lastIndex)
+                    val offset = listState.firstVisibleItemScrollOffset.coerceAtLeast(0)
+                    latestSaveScroll(latestMessages[idx].id, offset)
+                }
+            }
         }
     }
 
@@ -279,92 +420,185 @@ fun ChatScreen(
             }
         }
     ) { padding ->
-        if (messages.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (isChannel) {
-                        "Belum ada pembaruan di saluran ini."
-                    } else {
-                        "Belum ada pesan di percakapan ini."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.secondaryInk
-                )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            if (messages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isChannel) {
+                            "Belum ada pembaruan di saluran ini."
+                        } else {
+                            "Belum ada pesan di percakapan ini."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.secondaryInk
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    itemsIndexed(
+                        items = messages,
+                        key = { _, it -> it.id },
+                        contentType = { _, it -> "${it.isFromMe}_${it.kind}" }
+                    ) { idx, msg ->
+                        val prev = messages.getOrNull(idx - 1)
+                        val isFirstInSenderRun = prev == null ||
+                            prev.isFromMe != msg.isFromMe ||
+                            prev.senderJid != msg.senderJid
+
+                        val showUnreadHeader = firstUnreadDividerIndex > 0 &&
+                            idx == (messages.size - firstUnreadDividerIndex).coerceAtLeast(0)
+
+                        val resolvedSenderName = remember(msg.senderJid, msg.senderName, contactsByJid, lidToPn, isGroupLike) {
+                            if (!msg.isFromMe && isGroupLike) {
+                                ContactResolver.resolveDisplayName(
+                                    rawJid = msg.senderJid,
+                                    fallbackPushName = msg.senderName
+                                        .takeUnless { ContactResolver.isFallbackLabel(it, msg.senderJid) }
+                                        .orEmpty(),
+                                    contactsByJid = contactsByJid,
+                                    lidToPn = lidToPn
+                                )
+                            } else {
+                                msg.senderName
+                            }
+                        }
+                        val senderAvatarUrl = remember(msg.senderJid, contactsByJid, lidToPn, isGroupLike) {
+                            if (!msg.isFromMe && isGroupLike) {
+                                ContactResolver.resolveAvatarUrl(
+                                    rawJid = msg.senderJid,
+                                    chatAvatarUrl = "",
+                                    contactsByJid = contactsByJid,
+                                    lidToPn = lidToPn
+                                )
+                            } else {
+                                ""
+                            }
+                        }
+
+                        LaunchedEffect(msg.senderJid, lidToPn[msg.senderJid]) {
+                            if (!msg.isFromMe && msg.senderJid.endsWith("@lid") && lidToPn[msg.senderJid] == null) {
+                                onRequestResolveLid(msg.senderJid)
+                            }
+                        }
+
+                        val senderAvatarTarget = ContactResolver.resolvePnJid(msg.senderJid, lidToPn)
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(160, easing = SmoothCurve),
+                                    fadeOutSpec = tween(120),
+                                    placementSpec = spring(
+                                        dampingRatio = 0.9f,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                )
+                        ) {
+                            if (showUnreadHeader) {
+                                UnreadDivider()
+                            }
+                            MessageBubble(
+                                message = msg,
+                                showGroupAvatar = isGroupLike && !msg.isFromMe,
+                                isFirstInRun = isFirstInSenderRun,
+                                senderName = resolvedSenderName,
+                                senderAvatarUrl = senderAvatarUrl,
+                                onRequestSenderAvatar = {
+                                    if (senderAvatarTarget.isNotBlank() && !senderAvatarTarget.endsWith("@g.us")) {
+                                        onRequestAvatar(senderAvatarTarget, ChatCategory.DIRECT, false)
+                                    }
+                                },
+                                isDownloading = msg.id in downloadingMediaIds,
+                                mediaError = mediaErrors[msg.id],
+                                onDownload = { onDownloadMedia(msg) },
+                                onOpenLocal = { path, mime ->
+                                    openLocalMediaExternally(context, path, mime)
+                                },
+                                onRetry = { onRetryMessage(msg) }
+                            )
+                        }
+                    }
+                }
             }
-        } else {
-            LazyColumn(
-                state = listState,
+
+            // Smooth Telegram-style scroll-to-bottom button with unread count badge.
+            AnimatedVisibility(
+                visible = showScrollToBottom,
+                enter = fadeIn(tween(180, easing = SmoothCurve)) +
+                    scaleIn(tween(180, easing = SmoothCurve), initialScale = 0.78f) +
+                    slideInVertically(tween(180, easing = SmoothCurve)) { it / 2 },
+                exit = fadeOut(tween(140, easing = SmoothCurve)) +
+                    scaleOut(tween(140, easing = SmoothCurve), targetScale = 0.78f) +
+                    slideOutVertically(tween(140, easing = SmoothCurve)) { it / 2 },
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 14.dp)
             ) {
-                item { Spacer(modifier = Modifier.height(6.dp)) }
-                itemsIndexed(messages, key = { _, it -> it.id }) { idx, msg ->
-                    val prev = messages.getOrNull(idx - 1)
-                    val isFirstInSenderRun = prev == null ||
-                        prev.isFromMe != msg.isFromMe ||
-                        prev.senderJid != msg.senderJid
-
-                    val resolvedSenderName = if (!msg.isFromMe && isGroupLike) {
-                        ContactResolver.resolveDisplayName(
-                            rawJid = msg.senderJid,
-                            fallbackPushName = msg.senderName
-                                .takeUnless { ContactResolver.isFallbackLabel(it, msg.senderJid) }
-                                .orEmpty(),
-                            contactsByJid = contactsByJid,
-                            lidToPn = lidToPn
-                        )
-                    } else {
-                        msg.senderName
-                    }
-                    val senderAvatarUrl = if (!msg.isFromMe && isGroupLike) {
-                        ContactResolver.resolveAvatarUrl(
-                            rawJid = msg.senderJid,
-                            chatAvatarUrl = "",
-                            contactsByJid = contactsByJid,
-                            lidToPn = lidToPn
-                        )
-                    } else {
-                        ""
-                    }
-
-                    LaunchedEffect(msg.senderJid, lidToPn[msg.senderJid]) {
-                        if (!msg.isFromMe && msg.senderJid.endsWith("@lid") && lidToPn[msg.senderJid] == null) {
-                            onRequestResolveLid(msg.senderJid)
+                Box(contentAlignment = Alignment.TopCenter) {
+                    Surface(
+                        shape = CircleShape,
+                        color = colors.surface,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .size(42.dp)
+                            .border(1.dp, colors.divider, CircleShape)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) {
+                                scope.launch {
+                                    newMessagesWhileUp = 0
+                                    if (messages.isNotEmpty()) {
+                                        val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                        if (messages.lastIndex - lastVis > 30) {
+                                            listState.scrollToItem((messages.lastIndex - 18).coerceAtLeast(0))
+                                        }
+                                        listState.animateScrollToItem(messages.lastIndex)
+                                    }
+                                }
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_down),
+                                contentDescription = "Gulir ke pesan terbaru",
+                                tint = colors.primaryInk,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
 
-                    val senderAvatarTarget = ContactResolver.resolvePnJid(msg.senderJid, lidToPn)
-
-                    MessageBubble(
-                        message = msg,
-                        showGroupAvatar = isGroupLike && !msg.isFromMe,
-                        isFirstInRun = isFirstInSenderRun,
-                        senderName = resolvedSenderName,
-                        senderAvatarUrl = senderAvatarUrl,
-                        onRequestSenderAvatar = {
-                            if (senderAvatarTarget.isNotBlank() && !senderAvatarTarget.endsWith("@g.us")) {
-                                onRequestAvatar(senderAvatarTarget, ChatCategory.DIRECT, false)
-                            }
-                        },
-                        isDownloading = msg.id in downloadingMediaIds,
-                        mediaError = mediaErrors[msg.id],
-                        onDownload = { onDownloadMedia(msg) },
-                        onOpenLocal = { path, mime ->
-                            openLocalMediaExternally(context, path, mime)
-                        },
-                        onRetry = { onRetryMessage(msg) }
-                    )
+                    if (newMessagesWhileUp > 0) {
+                        Box(
+                            modifier = Modifier
+                                .background(MaterialTheme.colorScheme.primary, CircleShape)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (newMessagesWhileUp > 99) "99+" else newMessagesWhileUp.toString(),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum")
+                            )
+                        }
+                    }
                 }
-                item { Spacer(modifier = Modifier.height(8.dp)) }
             }
         }
     }
@@ -382,6 +616,31 @@ fun ChatScreen(
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun UnreadDivider() {
+    val colors = LocalWhisperColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), modifier = Modifier.weight(1f))
+        Text(
+            text = "Pesan belum dibaca",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.primaryInk,
+            modifier = Modifier
+                .background(colors.surface, RoundedCornerShape(10.dp))
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 3.dp)
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), modifier = Modifier.weight(1f))
     }
 }
 
@@ -414,7 +673,7 @@ private fun MessageBubble(
     }
     val mimeType = metaObj?.optString("mimetype").orEmpty()
     val durationSecs = metaObj?.optInt("duration_secs", 0) ?: 0
-    val localExists = remember(message.mediaLocalPath) {
+    val localExists = remember(message.id, message.mediaLocalPath) {
         message.mediaLocalPath.isNotBlank() && File(message.mediaLocalPath).exists()
     }
     val canDownload = message.mediaMetaJson.isNotBlank() && !localExists
@@ -444,6 +703,7 @@ private fun MessageBubble(
         Column(
             modifier = Modifier
                 .widthIn(max = 290.dp)
+                .animateContentSize(animationSpec = tween(180, easing = SmoothCurve))
                 .then(
                     if (isSticker) {
                         Modifier

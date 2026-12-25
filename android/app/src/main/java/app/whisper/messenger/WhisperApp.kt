@@ -24,9 +24,11 @@ class WhisperApp : Application() {
         val syncChannel = NotificationChannel(
             CHANNEL_SYNC,
             getString(R.string.notification_channel_sync),
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
         val msgChannel = NotificationChannel(
             CHANNEL_MESSAGES,
