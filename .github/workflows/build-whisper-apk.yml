@@ -83,40 +83,45 @@ jobs:
           done
           RUST_TARGETS="${RUST_TARGETS%,}"
 
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
+            NDK_PATH="$ANDROID_NDK_HOME"
+          else
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          fi
+          RESOLVED_NDK_VERSION="$(basename "$NDK_PATH")"
+
           echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
           echo "abis=$ABIS" >> "$GITHUB_OUTPUT"
           echo "rust_profile=$RUST_PROFILE" >> "$GITHUB_OUTPUT"
           echo "gradle_task=$GRADLE_TASK" >> "$GITHUB_OUTPUT"
           echo "rust_targets=$RUST_TARGETS" >> "$GITHUB_OUTPUT"
           echo "cargo_ndk_args=$CARGO_NDK_ARGS" >> "$GITHUB_OUTPUT"
+          echo "sdk_root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
+          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "ndk_version=$RESOLVED_NDK_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Restore compiled libwhisper_core.so cache
         id: jni_cache
         uses: actions/cache@v4
         with:
           path: android/app/src/main/jniLibs
-          key: ${{ runner.os }}-whisper-so-${{ steps.cfg.outputs.rust_profile }}-${{ steps.cfg.outputs.abis }}-${{ env.NDK_VERSION }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/.cargo/config.toml', 'rust/src/**/*.rs') }}
+          key: ${{ runner.os }}-whisper-so-${{ steps.cfg.outputs.rust_profile }}-${{ steps.cfg.outputs.abis }}-${{ steps.cfg.outputs.ndk_version }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/.cargo/config.toml', 'rust/src/**/*.rs') }}
 
-      - name: Restore Android NDK cache
+      - name: Ensure Android NDK is available
         if: steps.jni_cache.outputs.cache-hit != 'true'
-        id: ndk_cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
-          key: ${{ runner.os }}-android-ndk-${{ env.NDK_VERSION }}
-
-      - name: Install Android NDK
-        if: steps.jni_cache.outputs.cache-hit != 'true' && steps.ndk_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          if [ -d "${ANDROID_HOME}/ndk/${NDK_VERSION}" ]; then
-            echo "NDK ${NDK_VERSION} already installed."
+          if [ -d "${{ steps.cfg.outputs.ndk_path }}" ]; then
+            echo "Using preinstalled NDK at ${{ steps.cfg.outputs.ndk_path }}"
             exit 0
           fi
           set +o pipefail
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "${{ steps.cfg.outputs.sdk_root }}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           set -o pipefail
-          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          "${{ steps.cfg.outputs.sdk_root }}/cmdline-tools/latest/bin/sdkmanager" "ndk;${{ env.NDK_VERSION }}" > /dev/null
 
       - name: Install Rust toolchain
         if: steps.jni_cache.outputs.cache-hit != 'true'
@@ -143,7 +148,8 @@ jobs:
         if: steps.jni_cache.outputs.cache-hit != 'true'
         working-directory: rust
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          ANDROID_NDK_HOME: ${{ steps.cfg.outputs.ndk_path }}
+          ANDROID_NDK_ROOT: ${{ steps.cfg.outputs.ndk_path }}
         run: |
           mkdir -p ../android/app/src/main/jniLibs
           cargo ndk ${{ steps.cfg.outputs.cargo_ndk_args }} \
