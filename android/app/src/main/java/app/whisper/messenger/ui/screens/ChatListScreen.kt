@@ -856,7 +856,7 @@ fun ChatListScreen(
             containerColor = colors.surface
         ) {
             StickerInfoSheetContent(
-                filePath = stickerDetail.localPath,
+                filePath = stickerDetail.filePath,
                 isAnimated = stickerDetail.isAnimated,
                 isFavorite = stillFav,
                 overrideMeta = StickerMeta(
