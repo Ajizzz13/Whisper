@@ -1,3 +1,5 @@
+<img src="assets/whisper-icon.svg" alt="Ikon Whisper" width="72" height="72" />
+
 # Whisper
 
 Klien Android pendamping WhatsApp yang memakai core Rust dari [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust). Seluruh proses build APK dilakukan di GitHub Actions (tidak ada build lokal).
@@ -12,12 +14,12 @@ Klien Android pendamping WhatsApp yang memakai core Rust dari [oxidezap/whatsapp
 
 ## Optimasi Build Berulang di GitHub Actions
 
-1. **Cache `libwhisper_core.so` per hash sumber Rust**: jika Anda hanya mengubah UI Kotlin/Compose atau ikon, seluruh tahap Rust, NDK, dan `cargo-ndk` dilewati.
-2. **Cache NDK `27.2.12479018`**: menghindari unduhan ulang NDK pada setiap build Rust baru.
+1. **Cache `libwhisper_core.so` per hash sumber Rust**: jika Anda hanya mengubah UI Kotlin/Compose atau ikon, seluruh tahap Rust dan `cargo-ndk` dilewati.
+2. **Reused NDK runner (`ANDROID_NDK_ROOT`)**: langsung memakai NDK bawaan runner GitHub Actions tanpa mengunduh ulang NDK ~1 GB.
 3. **`Swatinem/rust-cache@v2` + `taiki-e/install-action@v2`**: menyimpan cache crate Rust (`diesel`, `libsqlite3-sys`, `ring`, `rustls`, `tokio`, `waproto`) dan memasang biner `cargo-ndk` tanpa kompilasi ulang.
 4. **Profil Cargo `ci` untuk build `debug`**: memakai `opt-level = 2`, `lto = false`, dan `codegen-units = 16` agar kompilasi lebih cepat daripada `release` (`lto = "thin"`).
-5. **Default ABI `arm64-v8a`**: memangkas waktu kompilasi hampir setengah pada build harian; `arm64-v8a,armeabi-v7a` tetap tersedia via `workflow_dispatch`.
-6. **Gradle build cache + parallel + configuration cache**: mempercepat kompilasi Kotlin/Compose lewat `gradle/actions/setup-gradle@v4`.
+5. **Default ABI `arm64-v8a`**: memangkas waktu kompilasi pada build harian; `arm64-v8a,armeabi-v7a` tetap tersedia via `workflow_dispatch`.
+6. **Gradle build cache + parallel**: mempercepat kompilasi Kotlin/Compose lewat `gradle/actions/setup-gradle@v4`.
 7. **Concurrency cancellation & `paths` filter**: membatalkan build lama saat ada push baru dan melewati build untuk perubahan dokumentasi.
 
 ## Cara Build APK
@@ -36,6 +38,14 @@ Tanpa secrets, APK `release` ditandatangani dengan debug keystore agar tetap dap
 - `WHISPER_KEY_ALIAS`
 - `WHISPER_KEY_PASSWORD`
 
-## Catatan
+## Kontribusi & Keamanan
 
-Ini adalah klien tidak resmi yang berjalan di atas `oxidezap/whatsapp-rust` dan tidak berafiliasi dengan WhatsApp atau Meta.
+- Panduan kontribusi: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Kode etik komunitas: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Pelaporan kerentanan keamanan: [SECURITY.md](SECURITY.md)
+
+## Lisensi & Catatan
+
+Proyek ini dirilis di bawah [Lisensi MIT](LICENSE).
+
+Whisper adalah klien tidak resmi yang berjalan di atas [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) dan tidak berafiliasi dengan WhatsApp atau Meta. Penggunaannya dapat melanggar Ketentuan Layanan Meta dan berisiko menyebabkan pembatasan atau penangguhan akun.

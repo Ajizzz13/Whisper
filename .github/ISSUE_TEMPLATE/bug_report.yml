@@ -1,0 +1,43 @@
+name: Laporan Bug
+description: Laporkan error build, crash, atau kendala koneksi pada Whisper
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Ringkasan masalah
+      description: Jelaskan apa yang terjadi dan apa yang seharusnya terjadi.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Bagian yang terdampak
+      options:
+        - Build GitHub Actions
+        - Core Rust (whisper_core)
+        - UI Android / Compose
+        - Penautan QR / Kode Telepon
+        - Notifikasi / Foreground Service
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Perangkat dan versi Android
+      placeholder: "Contoh: Android 14, arm64-v8a, debug build #12"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah reproduksi
+      placeholder: |
+        1. Buka Whisper
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log error (opsional)
+      description: Hapus nomor telepon, JID, atau isi pesan pribadi sebelum menempel log.
+      render: text

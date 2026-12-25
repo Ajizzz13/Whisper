@@ -15,7 +15,7 @@ struct EngineState {
     runtime: Runtime,
     client: Option<Arc<Client>>,
     bot_handle: Option<BotHandle>,
-    jvm: JavaVM,
+    jvm: Arc<JavaVM>,
     callback: GlobalRef,
 }
 
@@ -27,7 +27,7 @@ fn engine_slot() -> &'static Mutex<Option<EngineState>> {
 
 #[derive(Clone)]
 struct CallbackBridge {
-    jvm: JavaVM,
+    jvm: Arc<JavaVM>,
     callback: GlobalRef,
 }
 
@@ -150,7 +150,7 @@ where
         .ok_or_else(|| "client not ready".to_string())?;
     let handle = state.runtime.handle().clone();
     let bridge = CallbackBridge {
-        jvm: state.jvm.clone(),
+        jvm: Arc::clone(&state.jvm),
         callback: state.callback.clone(),
     };
     drop(guard);
@@ -186,7 +186,7 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
     };
 
     let jvm = match env.get_java_vm() {
-        Ok(vm) => vm,
+        Ok(vm) => Arc::new(vm),
         Err(e) => {
             error!("failed to capture JavaVM: {e}");
             return JNI_FALSE;
@@ -224,7 +224,7 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
     };
 
     let bridge = CallbackBridge {
-        jvm: jvm.clone(),
+        jvm: Arc::clone(&jvm),
         callback: global_cb.clone(),
     };
 

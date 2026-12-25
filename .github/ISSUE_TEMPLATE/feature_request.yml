@@ -1,0 +1,27 @@
+name: Permintaan Fitur
+description: Usulkan fitur atau perbaikan untuk Whisper
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Masalah yang ingin diselesaikan
+      description: Jelaskan kebutuhan atau kendala saat memakai Whisper sekarang.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Usulan solusi
+      description: Jelaskan perilaku yang diharapkan secara singkat.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Perkiraan cakupan
+      options:
+        - UI Android
+        - Core Rust / JNI
+        - GitHub Actions / Build
+        - Dokumentasi
