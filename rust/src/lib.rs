@@ -362,6 +362,7 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                                 ChatActivity::Typing => "typing",
                                 ChatActivity::RecordingAudio => "recording",
                                 ChatActivity::Idle => "idle",
+                                _ => "idle",
                             };
                             b.emit(json!({
                                 "type": "presence",
