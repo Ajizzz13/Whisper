@@ -16,14 +16,22 @@ import app.whisper.messenger.WhisperApp
 import app.whisper.messenger.bridge.WhisperCallback
 import app.whisper.messenger.bridge.WhisperEvent
 import app.whisper.messenger.bridge.WhisperNative
+import app.whisper.messenger.bridge.bareJid
 import app.whisper.messenger.bridge.classifyJid
 import app.whisper.messenger.bridge.formatJidLabel
 import app.whisper.messenger.bridge.parseWhisperEvent
 import app.whisper.messenger.data.ChatCategory
+import app.whisper.messenger.data.ChatDao
 import app.whisper.messenger.data.ChatEntity
+import app.whisper.messenger.data.ContactDao
 import app.whisper.messenger.data.ContactEntity
+import app.whisper.messenger.data.ContactResolver
 import app.whisper.messenger.data.DeviceContactsLoader
+import app.whisper.messenger.data.LidPnDao
+import app.whisper.messenger.data.LidPnEntity
+import app.whisper.messenger.data.MediaFiles
 import app.whisper.messenger.data.MessageEntity
+import app.whisper.messenger.data.StoryEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -57,7 +66,10 @@ data class EngineUiState(
     val selfName: String = "",
     val historySyncing: Boolean = false,
     val presenceByChat: Map<String, String> = emptyMap(),
-    val activeChatJid: String? = null
+    val activeChatJid: String? = null,
+    val downloadingMediaIds: Set<String> = emptySet(),
+    val mediaErrors: Map<String, String> = emptyMap(),
+    val statusNotice: String? = null
 )
 
 object WhisperEngineHub {
@@ -75,11 +87,32 @@ object WhisperEngineHub {
     fun setPairCodeLoading(loading: Boolean) {
         _state.update { it.copy(pairCodeLoading = loading, pairCodeError = null) }
     }
+
+    fun markMediaDownloading(id: String) {
+        _state.update {
+            it.copy(
+                downloadingMediaIds = it.downloadingMediaIds + id,
+                mediaErrors = it.mediaErrors - id
+            )
+        }
+    }
+
+    fun clearStatusNotice() {
+        _state.update { it.copy(statusNotice = null) }
+    }
+
+    fun setStatusNotice(message: String) {
+        _state.update { it.copy(statusNotice = message) }
+    }
 }
+
+private const val AUTO_DOWNLOAD_MAX_BYTES = 5L * 1024L * 1024L
+private const val STORY_TTL_MS = 24L * 60L * 60L * 1000L
 
 class WhisperService : Service(), WhisperCallback {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestedAvatars = ConcurrentHashMap.newKeySet<String>()
+    private val requestedLids = ConcurrentHashMap.newKeySet<String>()
     private var started = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -150,9 +183,65 @@ class WhisperService : Service(), WhisperCallback {
     }
 
     private fun requestAvatarOnce(jid: String, category: String, isCommunityParent: Boolean) {
-        if (category == ChatCategory.CHANNEL || jid.endsWith("@newsletter")) return
-        if (requestedAvatars.add(jid)) {
-            WhisperNative.nativeFetchAvatar(jid, category, isCommunityParent)
+        val clean = bareJid(jid)
+        if (clean.isBlank() || category == ChatCategory.CHANNEL || clean.endsWith("@newsletter")) return
+        if (requestedAvatars.add(clean)) {
+            WhisperNative.nativeFetchAvatar(clean, category, isCommunityParent)
+        }
+    }
+
+    private fun requestLidResolveOnce(lid: String) {
+        val clean = bareJid(lid)
+        if (!clean.endsWith("@lid")) return
+        if (requestedLids.add(clean)) {
+            WhisperNative.nativeResolveLid(clean)
+        }
+    }
+
+    private fun maybeAutoDownloadMedia(id: String, kind: String, mediaMeta: String, isStory: Boolean) {
+        if (mediaMeta.isBlank()) return
+        if (kind != "image" && kind != "sticker") return
+        val meta = runCatching { JSONObject(mediaMeta) }.getOrNull() ?: return
+        val length = meta.optLong("file_length", 0L)
+        if (length > AUTO_DOWNLOAD_MAX_BYTES) return
+        val destPath = MediaFiles.incomingTargetPath(
+            context = this,
+            id = if (isStory) "story_$id" else id,
+            kind = kind,
+            mimeType = meta.optString("mimetype"),
+            fileName = meta.optString("file_name")
+        )
+        WhisperEngineHub.markMediaDownloading(id)
+        WhisperNative.nativeDownloadMedia(id, mediaMeta, destPath, isStory)
+    }
+
+    private suspend fun reconcileDirectChatNames(
+        chatDao: ChatDao,
+        contactDao: ContactDao,
+        lidPnDao: LidPnDao
+    ) {
+        val contactsByJid = contactDao.getAll().associateBy { it.jid }
+        val lidToPn = lidPnDao.getAll().associate { it.lidJid to it.pnJid }
+        val chats = chatDao.getAll()
+        for (chat in chats) {
+            if (chat.category != ChatCategory.DIRECT) continue
+            val contact = ContactResolver.resolveContact(chat.jid, contactsByJid, lidToPn)
+            val resolvedAvatar = ContactResolver.resolveAvatarUrl(chat.jid, chat.avatarUrl, contactsByJid, lidToPn)
+            val targetName = when {
+                contact != null && contact.name.isNotBlank() -> contact.name
+                ContactResolver.isFallbackLabel(chat.displayName, chat.jid) &&
+                    contact != null && contact.pushName.isNotBlank() -> contact.pushName
+                else -> ""
+            }
+            if (targetName.isNotBlank() && targetName != chat.displayName) {
+                chatDao.updateDisplayName(chat.jid, targetName)
+            }
+            if (resolvedAvatar.isNotBlank() && chat.avatarUrl.isBlank()) {
+                chatDao.updateAvatar(chat.jid, resolvedAvatar)
+            }
+            if (chat.jid.endsWith("@lid") && lidToPn[chat.jid] == null) {
+                requestLidResolveOnce(chat.jid)
+            }
         }
     }
 
@@ -160,7 +249,9 @@ class WhisperService : Service(), WhisperCallback {
         val app = application as WhisperApp
         val chatDao = app.database.chatDao()
         val contactDao = app.database.contactDao()
+        val lidPnDao = app.database.lidPnDao()
         val messageDao = app.database.messageDao()
+        val storyDao = app.database.storyDao()
 
         when (event) {
             is WhisperEvent.Status -> {
@@ -238,16 +329,21 @@ class WhisperService : Service(), WhisperCallback {
                     )
                 }
                 updateForegroundNotification("Terhubung")
-                // Auto-import saved device contacts once connected if permission is already granted.
+                storyDao.deleteOlderThan(System.currentTimeMillis() - STORY_TTL_MS)
                 if (DeviceContactsLoader.hasPermission(this)) {
-                    syncDeviceContactsIntoDb(contactDao, chatDao)
+                    syncDeviceContactsIntoDb(contactDao, chatDao, lidPnDao)
+                } else {
+                    reconcileDirectChatNames(chatDao, contactDao, lidPnDao)
                 }
             }
             is WhisperEvent.LoggedOut -> {
                 requestedAvatars.clear()
+                requestedLids.clear()
                 chatDao.clearAll()
                 contactDao.clearAll()
+                lidPnDao.clearAll()
                 messageDao.clearAll()
+                storyDao.clearAll()
                 File(filesDir, "wa_session/whatsapp.db").delete()
                 WhisperEngineHub.updateState {
                     EngineUiState(
@@ -257,20 +353,48 @@ class WhisperService : Service(), WhisperCallback {
                 }
                 updateForegroundNotification("Sesi keluar")
             }
+            is WhisperEvent.LidPnMap -> {
+                if (event.items.isNotEmpty()) {
+                    lidPnDao.upsertAll(event.items.map { LidPnEntity(lidJid = it.lid, pnJid = it.pn) })
+                    reconcileDirectChatNames(chatDao, contactDao, lidPnDao)
+                }
+            }
             is WhisperEvent.Message -> {
                 val isViewingChat = WhisperEngineHub.state.value.activeChatJid == event.chatJid
                 val status = if (event.isFromMe) "sent" else "delivered"
+
+                val contactsByJid = contactDao.getAll().associateBy { it.jid }
+                val lidToPn = lidPnDao.getAll().associate { it.lidJid to it.pnJid }.toMutableMap()
+                if (event.senderJid.endsWith("@lid") && event.senderPn.endsWith("@s.whatsapp.net")) {
+                    lidPnDao.upsertAll(listOf(LidPnEntity(lidJid = event.senderJid, pnJid = event.senderPn)))
+                    lidToPn[event.senderJid] = event.senderPn
+                }
+
+                val senderResolvedName = if (event.isFromMe) {
+                    ""
+                } else {
+                    ContactResolver.resolveDisplayName(
+                        rawJid = event.senderPn.ifBlank { event.senderJid },
+                        fallbackPushName = event.pushName,
+                        contactsByJid = contactsByJid,
+                        lidToPn = lidToPn
+                    )
+                }
+
+                val existingMsg = messageDao.getById(event.id)
                 messageDao.upsert(
                     MessageEntity(
                         id = event.id,
                         chatJid = event.chatJid,
-                        senderJid = event.senderJid,
-                        senderName = event.pushName,
+                        senderJid = event.senderPn.ifBlank { event.senderJid },
+                        senderName = senderResolvedName,
                         isFromMe = event.isFromMe,
                         body = event.body,
                         kind = event.kind,
                         timestampMs = event.timestampMs,
-                        status = status
+                        status = status,
+                        mediaMetaJson = event.mediaMeta,
+                        mediaLocalPath = existingMsg?.mediaLocalPath.orEmpty()
                     )
                 )
 
@@ -286,24 +410,25 @@ class WhisperService : Service(), WhisperCallback {
                 val isGroupLike = resolvedCategory == ChatCategory.GROUP ||
                     resolvedCategory == ChatCategory.COMMUNITY
 
-                val contact = if (resolvedCategory == ChatCategory.DIRECT) {
-                    contactDao.getByJid(event.chatJid)
+                val resolvedContact = if (resolvedCategory == ChatCategory.DIRECT) {
+                    ContactResolver.resolveContact(event.chatJid, contactsByJid, lidToPn)
                 } else {
                     null
                 }
 
-                // Never overwrite group, community, or channel titles with a sender pushName.
                 val label = when {
                     resolvedCategory == ChatCategory.DIRECT -> {
                         when {
-                            contact != null && contact.name.isNotBlank() -> contact.name
+                            resolvedContact != null && resolvedContact.name.isNotBlank() -> resolvedContact.name
                             !event.isFromMe && event.pushName.isNotBlank() -> event.pushName
-                            existing != null && !isFallbackLabel(existing.displayName, event.chatJid) -> existing.displayName
-                            contact != null && contact.pushName.isNotBlank() -> contact.pushName
-                            else -> formatJidLabel(event.chatJid)
+                            existing != null && !ContactResolver.isFallbackLabel(existing.displayName, event.chatJid) ->
+                                existing.displayName
+                            resolvedContact != null && resolvedContact.pushName.isNotBlank() -> resolvedContact.pushName
+                            else -> formatJidLabel(ContactResolver.resolvePnJid(event.chatJid, lidToPn))
                         }
                     }
-                    existing != null && !isFallbackLabel(existing.displayName, event.chatJid) -> existing.displayName
+                    existing != null && !ContactResolver.isFallbackLabel(existing.displayName, event.chatJid) ->
+                        existing.displayName
                     else -> formatJidLabel(event.chatJid)
                 }
 
@@ -314,6 +439,9 @@ class WhisperService : Service(), WhisperCallback {
 
                 val lastTimestamp = maxOf(event.timestampMs, existing?.lastMessageAt ?: 0L)
                 val isNewest = event.timestampMs >= (existing?.lastMessageAt ?: 0L)
+                val avatarUrl = existing?.avatarUrl.orEmpty().ifBlank {
+                    ContactResolver.resolveAvatarUrl(event.chatJid, "", contactsByJid, lidToPn)
+                }
                 chatDao.upsert(
                     ChatEntity(
                         jid = event.chatJid,
@@ -323,7 +451,7 @@ class WhisperService : Service(), WhisperCallback {
                         parentJid = existing?.parentJid.orEmpty(),
                         isCommunityParent = existing?.isCommunityParent ?: false,
                         isAnnouncement = existing?.isAnnouncement ?: false,
-                        avatarUrl = existing?.avatarUrl.orEmpty().ifBlank { contact?.avatarUrl.orEmpty() },
+                        avatarUrl = avatarUrl,
                         subtitle = existing?.subtitle.orEmpty(),
                         lastMessage = if (isNewest) event.body else existing?.lastMessage.orEmpty(),
                         lastMessageAt = lastTimestamp,
@@ -333,21 +461,32 @@ class WhisperService : Service(), WhisperCallback {
                     )
                 )
 
-                // Store direct sender pushName so the contact picker stays populated.
-                if (resolvedCategory == ChatCategory.DIRECT && !event.isFromMe && event.pushName.isNotBlank()) {
-                    contactDao.upsert(
-                        ContactEntity(
-                            jid = event.chatJid,
-                            phone = event.chatJid.substringBefore("@"),
-                            name = contact?.name.orEmpty(),
-                            pushName = event.pushName,
-                            avatarUrl = contact?.avatarUrl.orEmpty(),
-                            updatedAtMs = System.currentTimeMillis()
+                val senderKey = event.senderPn.ifBlank { event.senderJid }
+                if (!event.isFromMe && senderKey.isNotBlank() &&
+                    !senderKey.endsWith("@g.us") && !senderKey.endsWith("@newsletter")
+                ) {
+                    val prevContact = contactsByJid[senderKey]
+                    if (event.pushName.isNotBlank()) {
+                        contactDao.upsert(
+                            ContactEntity(
+                                jid = senderKey,
+                                phone = if (senderKey.endsWith("@s.whatsapp.net")) senderKey.substringBefore("@") else "",
+                                name = prevContact?.name.orEmpty(),
+                                pushName = event.pushName,
+                                avatarUrl = prevContact?.avatarUrl.orEmpty(),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
                         )
-                    )
+                    }
+                    if (prevContact?.avatarUrl.isNullOrBlank()) {
+                        requestAvatarOnce(senderKey, ChatCategory.DIRECT, false)
+                    }
+                    if (senderKey.endsWith("@lid") && lidToPn[senderKey] == null) {
+                        requestLidResolveOnce(senderKey)
+                    }
                 }
 
-                if (existing?.avatarUrl.isNullOrBlank()) {
+                if (avatarUrl.isBlank()) {
                     requestAvatarOnce(
                         jid = event.chatJid,
                         category = resolvedCategory,
@@ -355,7 +494,10 @@ class WhisperService : Service(), WhisperCallback {
                     )
                 }
 
-                // Channels stay separated and silent from direct chat notifications.
+                if (existingMsg?.mediaLocalPath.isNullOrBlank()) {
+                    maybeAutoDownloadMedia(event.id, event.kind, event.mediaMeta, isStory = false)
+                }
+
                 if (!event.isFromMe && !isViewingChat && resolvedCategory != ChatCategory.CHANNEL) {
                     postMessageNotification(event.chatJid, label, event.body)
                 }
@@ -365,11 +507,95 @@ class WhisperService : Service(), WhisperCallback {
                     WhisperNative.nativeMarkRead(event.chatJid, sender, idsJson)
                 }
             }
+            is WhisperEvent.Story -> {
+                val now = System.currentTimeMillis()
+                val cutoff = now - STORY_TTL_MS
+                if (event.timestampMs > 0L && event.timestampMs < cutoff) return
+                val contactsByJid = contactDao.getAll().associateBy { it.jid }
+                val lidToPn = lidPnDao.getAll().associate { it.lidJid to it.pnJid }.toMutableMap()
+                if (event.senderJid.endsWith("@lid") && event.senderPn.endsWith("@s.whatsapp.net")) {
+                    lidPnDao.upsertAll(listOf(LidPnEntity(lidJid = event.senderJid, pnJid = event.senderPn)))
+                    lidToPn[event.senderJid] = event.senderPn
+                }
+                val senderKey = event.senderPn.ifBlank { ContactResolver.resolvePnJid(event.senderJid, lidToPn) }
+                val resolvedName = if (event.isFromMe) {
+                    "Status Saya"
+                } else {
+                    ContactResolver.resolveDisplayName(
+                        rawJid = senderKey,
+                        fallbackPushName = event.pushName,
+                        contactsByJid = contactsByJid,
+                        lidToPn = lidToPn
+                    )
+                }
+                val prev = storyDao.getById(event.id)
+                storyDao.upsert(
+                    StoryEntity(
+                        id = event.id,
+                        senderJid = event.senderJid,
+                        senderPn = event.senderPn.ifBlank { if (senderKey.endsWith("@s.whatsapp.net")) senderKey else "" },
+                        senderName = resolvedName,
+                        isFromMe = event.isFromMe,
+                        kind = event.kind,
+                        body = event.body,
+                        mediaMetaJson = event.mediaMeta,
+                        mediaLocalPath = prev?.mediaLocalPath.orEmpty(),
+                        bgArgb = event.bgArgb,
+                        timestampMs = if (event.timestampMs > 0L) event.timestampMs else now,
+                        viewed = prev?.viewed ?: event.isFromMe
+                    )
+                )
+                storyDao.deleteOlderThan(cutoff)
+                if (!event.isFromMe && senderKey.isNotBlank()) {
+                    if (contactsByJid[senderKey]?.avatarUrl.isNullOrBlank()) {
+                        requestAvatarOnce(senderKey, ChatCategory.DIRECT, false)
+                    }
+                    if (senderKey.endsWith("@lid") && lidToPn[senderKey] == null) {
+                        requestLidResolveOnce(senderKey)
+                    }
+                }
+                if (prev?.mediaLocalPath.isNullOrBlank()) {
+                    maybeAutoDownloadMedia(event.id, event.kind, event.mediaMeta, isStory = true)
+                }
+            }
+            is WhisperEvent.MediaReady -> {
+                if (event.isStory) {
+                    storyDao.updateMediaLocalPath(event.messageId, event.path)
+                } else {
+                    messageDao.updateMediaLocalPath(event.messageId, event.path)
+                }
+                WhisperEngineHub.updateState {
+                    it.copy(
+                        downloadingMediaIds = it.downloadingMediaIds - event.messageId,
+                        mediaErrors = it.mediaErrors - event.messageId
+                    )
+                }
+            }
+            is WhisperEvent.MediaError -> {
+                WhisperEngineHub.updateState {
+                    it.copy(
+                        downloadingMediaIds = it.downloadingMediaIds - event.messageId,
+                        mediaErrors = it.mediaErrors + (event.messageId to event.error)
+                    )
+                }
+            }
+            is WhisperEvent.StatusSendOk -> {
+                val local = storyDao.getById(event.localId)
+                if (local != null && event.messageId.isNotBlank() && event.messageId != event.localId) {
+                    storyDao.upsert(local.copy(id = event.messageId))
+                    storyDao.deleteById(event.localId)
+                }
+                WhisperEngineHub.setStatusNotice("Status terkirim")
+            }
+            is WhisperEvent.StatusSendError -> {
+                storyDao.deleteById(event.localId)
+                WhisperEngineHub.setStatusNotice(event.error.ifBlank { "Gagal mengirim status" })
+            }
             is WhisperEvent.GroupsMeta -> {
                 val existingByJid = chatDao.getAll().associateBy { it.jid }
                 val parentNames = mutableMapOf<String, String>()
                 existingByJid.values.forEach { chat ->
-                    if (chat.isCommunityParent && !isFallbackLabel(chat.displayName, chat.jid)) {
+                    if (chat.isCommunityParent && !ContactResolver.isFallbackLabel(chat.displayName, chat.jid)) {
                         parentNames[chat.jid] = chat.displayName
                     }
                 }
@@ -384,7 +610,7 @@ class WhisperService : Service(), WhisperCallback {
                 for (item in event.items) {
                     val existing = existingByJid[item.jid]
                     val displayName = item.name.ifBlank {
-                        existing?.displayName?.takeUnless { isFallbackLabel(it, item.jid) }
+                        existing?.displayName?.takeUnless { ContactResolver.isFallbackLabel(it, item.jid) }
                             ?: formatJidLabel(item.jid)
                     }
                     val category = if (item.category == ChatCategory.COMMUNITY ||
@@ -441,7 +667,7 @@ class WhisperService : Service(), WhisperCallback {
                 val upserts = event.items.map { item ->
                     val existing = existingByJid[item.jid]
                     val displayName = item.name.ifBlank {
-                        existing?.displayName?.takeUnless { isFallbackLabel(it, item.jid) }
+                        existing?.displayName?.takeUnless { ContactResolver.isFallbackLabel(it, item.jid) }
                             ?: formatJidLabel(item.jid)
                     }
                     val subtitle = when {
@@ -473,9 +699,10 @@ class WhisperService : Service(), WhisperCallback {
             is WhisperEvent.ChatsMeta -> {
                 val existingByJid = chatDao.getAll().associateBy { it.jid }
                 val contactByJid = contactDao.getAll().associateBy { it.jid }
+                val lidToPn = lidPnDao.getAll().associate { it.lidJid to it.pnJid }
                 val parentNames = mutableMapOf<String, String>()
                 existingByJid.values.forEach { chat ->
-                    if (chat.isCommunityParent && !isFallbackLabel(chat.displayName, chat.jid)) {
+                    if (chat.isCommunityParent && !ContactResolver.isFallbackLabel(chat.displayName, chat.jid)) {
                         parentNames[chat.jid] = chat.displayName
                     }
                 }
@@ -498,13 +725,18 @@ class WhisperService : Service(), WhisperCallback {
                         item.category == ChatCategory.GROUP || item.jid.endsWith("@g.us") -> ChatCategory.GROUP
                         else -> ChatCategory.DIRECT
                     }
-                    val contact = if (category == ChatCategory.DIRECT) contactByJid[item.jid] else null
+                    val contact = if (category == ChatCategory.DIRECT) {
+                        ContactResolver.resolveContact(item.jid, contactByJid, lidToPn)
+                    } else {
+                        null
+                    }
                     val bestName = when {
                         contact != null && contact.name.isNotBlank() -> contact.name
                         item.name.isNotBlank() -> item.name
-                        existing != null && !isFallbackLabel(existing.displayName, item.jid) -> existing.displayName
+                        existing != null && !ContactResolver.isFallbackLabel(existing.displayName, item.jid) ->
+                            existing.displayName
                         contact != null && contact.pushName.isNotBlank() -> contact.pushName
-                        else -> formatJidLabel(item.jid)
+                        else -> formatJidLabel(ContactResolver.resolvePnJid(item.jid, lidToPn))
                     }
                     val isParent = item.isCommunityParent || (existing?.isCommunityParent ?: false)
                     val isAnnouncement = item.isAnnouncement || (existing?.isAnnouncement ?: false)
@@ -520,7 +752,12 @@ class WhisperService : Service(), WhisperCallback {
                             else -> ""
                         }
                     }
-                    val avatarUrl = existing?.avatarUrl.orEmpty().ifBlank { contact?.avatarUrl.orEmpty() }
+                    val avatarUrl = ContactResolver.resolveAvatarUrl(
+                        rawJid = item.jid,
+                        chatAvatarUrl = existing?.avatarUrl.orEmpty(),
+                        contactsByJid = contactByJid,
+                        lidToPn = lidToPn
+                    )
                     upserts.add(
                         ChatEntity(
                             jid = item.jid,
@@ -543,6 +780,9 @@ class WhisperService : Service(), WhisperCallback {
                         fetchCount++
                         requestAvatarOnce(item.jid, category, isParent)
                     }
+                    if (category == ChatCategory.DIRECT && item.jid.endsWith("@lid") && lidToPn[item.jid] == null) {
+                        requestLidResolveOnce(item.jid)
+                    }
                 }
                 if (upserts.isNotEmpty()) {
                     chatDao.upsertAll(upserts)
@@ -562,28 +802,19 @@ class WhisperService : Service(), WhisperCallback {
                     val name = item.name.ifBlank { prev?.name.orEmpty() }
                     val pushName = item.pushName.ifBlank { prev?.pushName.orEmpty() }
                     val avatarUrl = prev?.avatarUrl.orEmpty()
-                    val contact = ContactEntity(
-                        jid = item.jid,
-                        phone = item.jid.substringBefore("@"),
-                        name = name,
-                        pushName = pushName,
-                        avatarUrl = avatarUrl,
-                        updatedAtMs = now
+                    val phone = if (item.jid.endsWith("@s.whatsapp.net")) item.jid.substringBefore("@") else prev?.phone.orEmpty()
+                    mergedContacts.add(
+                        ContactEntity(
+                            jid = item.jid,
+                            phone = phone,
+                            name = name,
+                            pushName = pushName,
+                            avatarUrl = avatarUrl,
+                            updatedAtMs = now
+                        )
                     )
-                    mergedContacts.add(contact)
 
-                    val chat = existingChats[item.jid]
-                    if (chat != null &&
-                        chat.category == ChatCategory.DIRECT &&
-                        (isFallbackLabel(chat.displayName, item.jid) || (name.isNotBlank() && chat.displayName != name))
-                    ) {
-                        val updatedName = name.ifBlank { pushName }
-                        if (updatedName.isNotBlank()) {
-                            chatDao.updateDisplayName(item.jid, updatedName)
-                        }
-                    }
-
-                    if (avatarUrl.isBlank() && chat != null && fetchCount < 25) {
+                    if (avatarUrl.isBlank() && existingChats[item.jid] != null && fetchCount < 25) {
                         fetchCount++
                         requestAvatarOnce(item.jid, ChatCategory.DIRECT, false)
                     }
@@ -591,11 +822,23 @@ class WhisperService : Service(), WhisperCallback {
 
                 if (mergedContacts.isNotEmpty()) {
                     contactDao.upsertAll(mergedContacts)
+                    reconcileDirectChatNames(chatDao, contactDao, lidPnDao)
                 }
             }
             is WhisperEvent.Avatar -> {
                 chatDao.updateAvatar(event.jid, event.url)
                 contactDao.updateAvatar(event.jid, event.url)
+                if (event.jid.endsWith("@s.whatsapp.net")) {
+                    lidPnDao.getLidsForPn(event.jid).forEach { lid ->
+                        chatDao.updateAvatar(lid, event.url)
+                        contactDao.updateAvatar(lid, event.url)
+                    }
+                } else if (event.jid.endsWith("@lid")) {
+                    lidPnDao.getPnForLid(event.jid)?.let { pn ->
+                        chatDao.updateAvatar(pn, event.url)
+                        contactDao.updateAvatar(pn, event.url)
+                    }
+                }
             }
             is WhisperEvent.SendOk -> {
                 val local = messageDao.getById(event.localId)
@@ -651,13 +894,13 @@ class WhisperService : Service(), WhisperCallback {
     }
 
     private suspend fun syncDeviceContactsIntoDb(
-        contactDao: app.whisper.messenger.data.ContactDao,
-        chatDao: app.whisper.messenger.data.ChatDao
+        contactDao: ContactDao,
+        chatDao: ChatDao,
+        lidPnDao: LidPnDao
     ) {
         val loaded = DeviceContactsLoader.load(this)
         if (loaded.isEmpty()) return
         val existingContacts = contactDao.getAll().associateBy { it.jid }
-        val existingChats = chatDao.getAll().associateBy { it.jid }
         val merged = loaded.map { item ->
             val prev = existingContacts[item.jid]
             item.copy(
@@ -667,16 +910,7 @@ class WhisperService : Service(), WhisperCallback {
             )
         }
         contactDao.upsertAll(merged)
-        merged.forEach { contact ->
-            val chat = existingChats[contact.jid]
-            if (chat != null &&
-                chat.category == ChatCategory.DIRECT &&
-                contact.name.isNotBlank() &&
-                isFallbackLabel(chat.displayName, contact.jid)
-            ) {
-                chatDao.updateDisplayName(contact.jid, contact.name)
-            }
-        }
+        reconcileDirectChatNames(chatDao, contactDao, lidPnDao)
     }
 
     private fun startForegroundCompat(text: String) {
@@ -761,14 +995,6 @@ class WhisperService : Service(), WhisperCallback {
             context.startForegroundService(intent)
         }
     }
-}
-
-private fun isFallbackLabel(displayName: String, jid: String): Boolean {
-    if (displayName.isBlank()) return true
-    if (displayName == jid || displayName == jid.substringBefore("@")) return true
-    if (displayName.startsWith("Grup ") || displayName.startsWith("Saluran ")) return true
-    if (displayName.startsWith("+") && displayName.drop(1).all { it.isDigit() }) return true
-    return false
 }
 
 private fun formatCompactCount(count: Long): String {

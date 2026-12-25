@@ -2,18 +2,23 @@ package app.whisper.messenger.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.whisper.messenger.WhisperApp
 import app.whisper.messenger.bridge.WhisperNative
+import app.whisper.messenger.bridge.bareJid
 import app.whisper.messenger.bridge.classifyJid
 import app.whisper.messenger.bridge.formatJidLabel
 import app.whisper.messenger.bridge.phoneToJid
 import app.whisper.messenger.data.ChatCategory
 import app.whisper.messenger.data.ChatEntity
 import app.whisper.messenger.data.ContactEntity
+import app.whisper.messenger.data.ContactResolver
 import app.whisper.messenger.data.DeviceContactsLoader
+import app.whisper.messenger.data.MediaFiles
 import app.whisper.messenger.data.MessageEntity
+import app.whisper.messenger.data.StoryEntity
 import app.whisper.messenger.data.ThemeMode
 import app.whisper.messenger.service.EngineUiState
 import app.whisper.messenger.service.WhisperEngineHub
@@ -27,18 +32,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+private const val STORY_TTL_MS = 24L * 60L * 60L * 1000L
 
 class WhisperViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as WhisperApp
     private val chatDao = app.database.chatDao()
     private val contactDao = app.database.contactDao()
+    private val lidPnDao = app.database.lidPnDao()
     private val messageDao = app.database.messageDao()
+    private val storyDao = app.database.storyDao()
     private val requestedAvatars = ConcurrentHashMap.newKeySet<String>()
+    private val requestedLids = ConcurrentHashMap.newKeySet<String>()
 
     val engineState: StateFlow<EngineUiState> = WhisperEngineHub.state
 
@@ -83,6 +95,22 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         SharingStarted.WhileSubscribed(5_000),
         emptyList()
     )
+
+    val lidToPn: StateFlow<Map<String, String>> = lidPnDao.observeAll()
+        .map { list -> list.associate { it.lidJid to it.pnJid } }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            emptyMap()
+        )
+
+    val stories: StateFlow<List<StoryEntity>> = storyDao
+        .observeRecent(System.currentTimeMillis() - STORY_TTL_MS)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            emptyList()
+        )
 
     private val _hasContactsPermission = MutableStateFlow(DeviceContactsLoader.hasPermission(app))
     val hasContactsPermission: StateFlow<Boolean> = _hasContactsPermission.asStateFlow()
@@ -129,7 +157,6 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
             val loaded = DeviceContactsLoader.load(context)
             if (loaded.isEmpty()) return@launch
             val existingContacts = contactDao.getAll().associateBy { it.jid }
-            val existingChats = chatDao.getAll().associateBy { it.jid }
             val merged = loaded.map { item ->
                 val prev = existingContacts[item.jid]
                 item.copy(
@@ -139,14 +166,14 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             contactDao.upsertAll(merged)
-            merged.forEach { contact ->
-                val chat = existingChats[contact.jid]
-                if (chat != null &&
-                    chat.category == ChatCategory.DIRECT &&
-                    contact.name.isNotBlank() &&
-                    (chat.displayName.startsWith("+") || chat.displayName == chat.jid.substringBefore("@"))
-                ) {
-                    chatDao.updateDisplayName(contact.jid, contact.name)
+
+            val allContactsMap = contactDao.getAll().associateBy { it.jid }
+            val lidMap = lidPnDao.getAll().associate { it.lidJid to it.pnJid }
+            chatDao.getAll().forEach { chat ->
+                if (chat.category != ChatCategory.DIRECT) return@forEach
+                val resolved = ContactResolver.resolveContact(chat.jid, allContactsMap, lidMap)
+                if (resolved != null && resolved.name.isNotBlank() && resolved.name != chat.displayName) {
+                    chatDao.updateDisplayName(chat.jid, resolved.name)
                 }
             }
         }
@@ -156,8 +183,10 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         if (_syncingMetadata.value) return
         _syncingMetadata.value = true
         requestedAvatars.clear()
+        requestedLids.clear()
         syncDeviceContacts(context)
         viewModelScope.launch(Dispatchers.IO) {
+            storyDao.deleteOlderThan(System.currentTimeMillis() - STORY_TTL_MS)
             if (WhisperNative.ensureLoaded()) {
                 WhisperNative.nativeSyncMetadata()
             }
@@ -167,12 +196,192 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun requestAvatar(jid: String, category: String, isCommunityParent: Boolean) {
-        if (category == ChatCategory.CHANNEL || jid.endsWith("@newsletter")) return
-        if (requestedAvatars.add(jid)) {
+        val clean = bareJid(jid)
+        if (clean.isBlank() || category == ChatCategory.CHANNEL || clean.endsWith("@newsletter")) return
+        if (requestedAvatars.add(clean)) {
             viewModelScope.launch(Dispatchers.IO) {
                 if (WhisperNative.ensureLoaded()) {
-                    WhisperNative.nativeFetchAvatar(jid, category, isCommunityParent)
+                    WhisperNative.nativeFetchAvatar(clean, category, isCommunityParent)
                 }
+            }
+        }
+    }
+
+    fun requestResolveLid(lid: String) {
+        val clean = bareJid(lid)
+        if (!clean.endsWith("@lid")) return
+        if (requestedLids.add(clean)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                if (WhisperNative.ensureLoaded()) {
+                    WhisperNative.nativeResolveLid(clean)
+                }
+            }
+        }
+    }
+
+    fun downloadMessageMedia(message: MessageEntity) {
+        if (message.mediaMetaJson.isBlank()) return
+        val meta = runCatching { JSONObject(message.mediaMetaJson) }.getOrNull() ?: return
+        val destPath = MediaFiles.incomingTargetPath(
+            context = app,
+            id = message.id,
+            kind = message.kind,
+            mimeType = meta.optString("mimetype"),
+            fileName = meta.optString("file_name")
+        )
+        WhisperEngineHub.markMediaDownloading(message.id)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (WhisperNative.ensureLoaded()) {
+                WhisperNative.nativeDownloadMedia(message.id, message.mediaMetaJson, destPath, false)
+            }
+        }
+    }
+
+    fun downloadStoryMedia(story: StoryEntity) {
+        if (story.mediaMetaJson.isBlank()) return
+        val meta = runCatching { JSONObject(story.mediaMetaJson) }.getOrNull() ?: return
+        val destPath = MediaFiles.incomingTargetPath(
+            context = app,
+            id = "story_${story.id}",
+            kind = story.kind,
+            mimeType = meta.optString("mimetype"),
+            fileName = meta.optString("file_name")
+        )
+        WhisperEngineHub.markMediaDownloading(story.id)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (WhisperNative.ensureLoaded()) {
+                WhisperNative.nativeDownloadMedia(story.id, story.mediaMetaJson, destPath, true)
+            }
+        }
+    }
+
+    fun markStoryViewed(storyId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            storyDao.markViewed(storyId)
+        }
+    }
+
+    fun sendStatusText(rawText: String, bgArgb: Int) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        val localId = "status-${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val recipientJids = linkedSetOf<String>()
+            contactDao.getAll().forEach { c ->
+                val clean = bareJid(c.jid)
+                if (clean.endsWith("@s.whatsapp.net")) recipientJids.add(clean)
+            }
+            chatDao.getAll().forEach { chat ->
+                if (chat.category == ChatCategory.DIRECT) {
+                    val clean = bareJid(chat.jid)
+                    if (clean.endsWith("@s.whatsapp.net")) recipientJids.add(clean)
+                }
+            }
+            if (recipientJids.isEmpty()) {
+                WhisperEngineHub.setStatusNotice("Sinkronkan kontak terlebih dahulu agar status memiliki penerima.")
+                return@launch
+            }
+            storyDao.upsert(
+                StoryEntity(
+                    id = localId,
+                    senderJid = WhisperEngineHub.state.value.selfPn.orEmpty(),
+                    senderPn = WhisperEngineHub.state.value.selfPn.orEmpty(),
+                    senderName = "Status Saya",
+                    isFromMe = true,
+                    kind = "text",
+                    body = text,
+                    bgArgb = bgArgb,
+                    timestampMs = now,
+                    viewed = true
+                )
+            )
+            if (WhisperNative.ensureLoaded()) {
+                WhisperNative.nativeSendStatusText(
+                    localId,
+                    text,
+                    bgArgb,
+                    JSONArray(recipientJids.toList()).toString()
+                )
+            }
+        }
+    }
+
+    fun clearStatusNotice() {
+        WhisperEngineHub.clearStatusNotice()
+    }
+
+    fun sendMedia(context: Context, chatJid: String, uri: Uri, kind: String, caption: String = "") {
+        if (chatJid.endsWith("@newsletter")) return
+        val localId = "local-${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val prepared = MediaFiles.prepareOutgoing(context, uri, localId, kind)
+            if (prepared == null) {
+                WhisperEngineHub.setStatusNotice("Gagal menyiapkan file media.")
+                return@launch
+            }
+            val label = when {
+                caption.isNotBlank() -> caption.trim()
+                kind == "image" -> "Foto"
+                kind == "video" -> "Video"
+                kind == "sticker" -> "Stiker"
+                kind == "audio" -> "Audio"
+                else -> prepared.fileName
+            }
+            val metaJson = JSONObject().apply {
+                put("kind", kind)
+                put("mimetype", prepared.mimeType)
+                put("file_name", prepared.fileName)
+                put("duration_secs", prepared.durationSecs)
+            }.toString()
+            messageDao.upsert(
+                MessageEntity(
+                    id = localId,
+                    chatJid = chatJid,
+                    senderJid = "",
+                    senderName = "",
+                    isFromMe = true,
+                    body = label,
+                    kind = kind,
+                    timestampMs = now,
+                    status = "pending",
+                    mediaMetaJson = metaJson,
+                    mediaLocalPath = prepared.filePath
+                )
+            )
+            val existing = chatDao.getByJid(chatJid)
+            val category = existing?.category ?: classifyJid(chatJid)
+            chatDao.upsert(
+                ChatEntity(
+                    jid = chatJid,
+                    displayName = existing?.displayName?.ifBlank { formatJidLabel(chatJid) } ?: formatJidLabel(chatJid),
+                    isGroup = existing?.isGroup ?: (category == ChatCategory.GROUP || category == ChatCategory.COMMUNITY),
+                    category = category,
+                    parentJid = existing?.parentJid.orEmpty(),
+                    isCommunityParent = existing?.isCommunityParent ?: false,
+                    isAnnouncement = existing?.isAnnouncement ?: false,
+                    avatarUrl = existing?.avatarUrl.orEmpty(),
+                    subtitle = existing?.subtitle.orEmpty(),
+                    lastMessage = label,
+                    lastMessageAt = now,
+                    lastFromMe = true,
+                    lastStatus = "pending",
+                    unreadCount = 0
+                )
+            )
+            if (WhisperNative.ensureLoaded()) {
+                WhisperNative.nativeSendMedia(
+                    chatJid = chatJid,
+                    localId = localId,
+                    kind = kind,
+                    filePath = prepared.filePath,
+                    mimeType = prepared.mimeType,
+                    fileName = prepared.fileName,
+                    caption = caption.trim(),
+                    thumbPath = prepared.thumbPath,
+                    durationSecs = prepared.durationSecs
+                )
             }
         }
     }
@@ -311,7 +520,24 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         if (!message.isFromMe || message.status != "failed") return
         viewModelScope.launch(Dispatchers.IO) {
             messageDao.updateStatus(message.id, "pending")
-            WhisperNative.nativeSendText(message.chatJid, message.id, message.body)
+            if (message.kind == "text") {
+                WhisperNative.nativeSendText(message.chatJid, message.id, message.body)
+            } else if (message.mediaLocalPath.isNotBlank()) {
+                val meta = runCatching { JSONObject(message.mediaMetaJson) }.getOrNull()
+                WhisperNative.nativeSendMedia(
+                    chatJid = message.chatJid,
+                    localId = message.id,
+                    kind = message.kind,
+                    filePath = message.mediaLocalPath,
+                    mimeType = meta?.optString("mimetype").orEmpty(),
+                    fileName = meta?.optString("file_name").orEmpty(),
+                    caption = message.body.takeUnless {
+                        it == "Foto" || it == "Video" || it == "Stiker" || it == "Audio"
+                    }.orEmpty(),
+                    thumbPath = "",
+                    durationSecs = meta?.optInt("duration_secs", 0) ?: 0
+                )
+            }
         }
     }
 
@@ -324,6 +550,7 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
     fun logout() {
         viewModelScope.launch(Dispatchers.IO) {
             requestedAvatars.clear()
+            requestedLids.clear()
             _selectedChatJid.value = null
             WhisperEngineHub.setActiveChat(null)
             WhisperNative.nativeLogout()

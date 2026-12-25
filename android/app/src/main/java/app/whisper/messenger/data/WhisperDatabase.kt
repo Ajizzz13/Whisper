@@ -59,6 +59,15 @@ data class ContactEntity(
 }
 
 @Entity(
+    tableName = "lid_pn_map",
+    indices = [Index(value = ["pnJid"])]
+)
+data class LidPnEntity(
+    @PrimaryKey val lidJid: String,
+    val pnJid: String
+)
+
+@Entity(
     tableName = "messages",
     indices = [Index(value = ["chatJid", "timestampMs"])]
 )
@@ -71,7 +80,28 @@ data class MessageEntity(
     val body: String,
     val kind: String,
     val timestampMs: Long,
-    val status: String
+    val status: String,
+    val mediaMetaJson: String = "",
+    val mediaLocalPath: String = ""
+)
+
+@Entity(
+    tableName = "stories",
+    indices = [Index(value = ["senderJid", "timestampMs"])]
+)
+data class StoryEntity(
+    @PrimaryKey val id: String,
+    val senderJid: String,
+    val senderPn: String = "",
+    val senderName: String = "",
+    val isFromMe: Boolean = false,
+    val kind: String = "text",
+    val body: String = "",
+    val mediaMetaJson: String = "",
+    val mediaLocalPath: String = "",
+    val bgArgb: Int = 0,
+    val timestampMs: Long = 0L,
+    val viewed: Boolean = false
 )
 
 @Dao
@@ -138,6 +168,27 @@ interface ContactDao {
 }
 
 @Dao
+interface LidPnDao {
+    @Query("SELECT * FROM lid_pn_map")
+    fun observeAll(): Flow<List<LidPnEntity>>
+
+    @Query("SELECT * FROM lid_pn_map")
+    suspend fun getAll(): List<LidPnEntity>
+
+    @Query("SELECT pnJid FROM lid_pn_map WHERE lidJid = :lidJid LIMIT 1")
+    suspend fun getPnForLid(lidJid: String): String?
+
+    @Query("SELECT lidJid FROM lid_pn_map WHERE pnJid = :pnJid")
+    suspend fun getLidsForPn(pnJid: String): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<LidPnEntity>)
+
+    @Query("DELETE FROM lid_pn_map")
+    suspend fun clearAll()
+}
+
+@Dao
 interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatJid = :chatJid ORDER BY timestampMs ASC")
     fun observeChat(chatJid: String): Flow<List<MessageEntity>>
@@ -157,6 +208,9 @@ interface MessageDao {
     @Query("UPDATE messages SET status = :status WHERE chatJid = :chatJid AND id IN (:ids)")
     suspend fun updateStatuses(chatJid: String, ids: List<String>, status: String)
 
+    @Query("UPDATE messages SET mediaLocalPath = :path WHERE id = :id")
+    suspend fun updateMediaLocalPath(id: String, path: String)
+
     @Query("SELECT id FROM messages WHERE chatJid = :chatJid AND isFromMe = 0 AND status != 'read' ORDER BY timestampMs DESC LIMIT 30")
     suspend fun getUnreadIncomingIds(chatJid: String): List<String>
 
@@ -167,15 +221,50 @@ interface MessageDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface StoryDao {
+    @Query("SELECT * FROM stories WHERE timestampMs >= :cutoffMs ORDER BY timestampMs DESC")
+    fun observeRecent(cutoffMs: Long): Flow<List<StoryEntity>>
+
+    @Query("SELECT * FROM stories WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): StoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(story: StoryEntity)
+
+    @Query("DELETE FROM stories WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("UPDATE stories SET mediaLocalPath = :path WHERE id = :id")
+    suspend fun updateMediaLocalPath(id: String, path: String)
+
+    @Query("UPDATE stories SET viewed = 1 WHERE id = :id")
+    suspend fun markViewed(id: String)
+
+    @Query("DELETE FROM stories WHERE timestampMs < :cutoffMs")
+    suspend fun deleteOlderThan(cutoffMs: Long)
+
+    @Query("DELETE FROM stories")
+    suspend fun clearAll()
+}
+
 @Database(
-    entities = [ChatEntity::class, ContactEntity::class, MessageEntity::class],
-    version = 2,
+    entities = [
+        ChatEntity::class,
+        ContactEntity::class,
+        LidPnEntity::class,
+        MessageEntity::class,
+        StoryEntity::class
+    ],
+    version = 3,
     exportSchema = false
 )
 abstract class WhisperDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
     abstract fun contactDao(): ContactDao
+    abstract fun lidPnDao(): LidPnDao
     abstract fun messageDao(): MessageDao
+    abstract fun storyDao(): StoryDao
 
     companion object {
         @Volatile

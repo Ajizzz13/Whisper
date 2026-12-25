@@ -43,7 +43,8 @@ private object AvatarCache {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    suspend fun getOrFetch(context: Context, url: String): Bitmap? {
+    suspend fun getOrFetch(context: Context, rawUrl: String): Bitmap? {
+        val url = if (rawUrl.startsWith("/")) "https://pps.whatsapp.net$rawUrl" else rawUrl
         if (url.isBlank() || (!url.startsWith("https://") && !url.startsWith("http://"))) {
             return null
         }
