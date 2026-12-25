@@ -109,7 +109,14 @@ jobs:
         if: steps.jni_cache.outputs.cache-hit != 'true' && steps.ndk_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          if [ -d "${ANDROID_HOME}/ndk/${NDK_VERSION}" ]; then
+            echo "NDK ${NDK_VERSION} already installed."
+            exit 0
+          fi
+          set +o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          set -o pipefail
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
 
       - name: Install Rust toolchain
         if: steps.jni_cache.outputs.cache-hit != 'true'
