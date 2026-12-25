@@ -21,13 +21,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.Send
-import androidx.compose.material.icons.outlined.Done
-import androidx.compose.material.icons.outlined.DoneAll
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,14 +40,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.whisper.messenger.R
+import app.whisper.messenger.data.ChatCategory
 import app.whisper.messenger.data.MessageEntity
 import app.whisper.messenger.service.ConnectionPhase
+import app.whisper.messenger.ui.components.AvatarImage
 import app.whisper.messenger.ui.theme.LocalWhisperColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,18 +63,25 @@ import java.util.Locale
 fun ChatScreen(
     chatTitle: String,
     chatJid: String,
+    category: String,
+    isCommunityParent: Boolean,
+    avatarUrl: String,
+    metaSubtitle: String,
     presence: String?,
     connectionPhase: ConnectionPhase,
     messages: List<MessageEntity>,
     onBack: () -> Unit,
+    onRequestAvatar: () -> Unit,
     onSend: (String) -> Unit,
     onRetryMessage: (MessageEntity) -> Unit
 ) {
     val colors = LocalWhisperColors.current
     val listState = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
-    val isGroup = chatJid.endsWith("@g.us")
-    val initial = chatTitle.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "W"
+    val isChannel = category == ChatCategory.CHANNEL || chatJid.endsWith("@newsletter")
+    val isGroupLike = category == ChatCategory.GROUP ||
+        category == ChatCategory.COMMUNITY ||
+        chatJid.endsWith("@g.us")
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -95,7 +100,7 @@ fun ChatScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            painter = painterResource(R.drawable.ic_back),
                             contentDescription = "Kembali ke daftar chat",
                             tint = colors.primaryInk
                         )
@@ -103,19 +108,14 @@ fun ChatScreen(
                 },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = initial,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
+                        AvatarImage(
+                            url = avatarUrl,
+                            label = chatTitle,
+                            shape = if (isCommunityParent) RoundedCornerShape(10.dp) else CircleShape,
+                            textSize = 16.sp,
+                            onMissingUrl = if (!isChannel) onRequestAvatar else null,
+                            modifier = Modifier.size(38.dp)
+                        )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
@@ -129,7 +129,14 @@ fun ChatScreen(
                                 "typing" -> "sedang mengetik..."
                                 "recording" -> "merekam pesan suara..."
                                 else -> when (connectionPhase) {
-                                    ConnectionPhase.CONNECTED -> if (isGroup) "Grup WhatsApp" else "WhatsApp"
+                                    ConnectionPhase.CONNECTED -> when {
+                                        metaSubtitle.isNotBlank() -> metaSubtitle
+                                        isChannel -> "Saluran WhatsApp"
+                                        isCommunityParent -> "Komunitas"
+                                        category == ChatCategory.COMMUNITY -> "Grup komunitas"
+                                        isGroupLike -> "Grup WhatsApp"
+                                        else -> "WhatsApp"
+                                    }
                                     ConnectionPhase.CONNECTING -> "Menghubungkan..."
                                     else -> "Offline"
                                 }
@@ -137,6 +144,8 @@ fun ChatScreen(
                             Text(
                                 text = subtitle,
                                 fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = if (presence != null) MaterialTheme.colorScheme.primary else colors.secondaryInk
                             )
                         }
@@ -145,52 +154,70 @@ fun ChatScreen(
             )
         },
         bottomBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface)
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom
-            ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    placeholder = { Text("Tulis pesan") },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(22.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = colors.divider,
-                        focusedContainerColor = colors.canvas,
-                        unfocusedContainerColor = colors.canvas
-                    ),
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
+            if (isChannel) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (draft.isNotBlank()) MaterialTheme.colorScheme.primary
-                            else colors.divider
-                        )
-                        .clickable(
-                            enabled = draft.isNotBlank(),
-                            role = Role.Button
-                        ) {
-                            onSend(draft)
-                            draft = ""
-                        },
+                        .fillMaxWidth()
+                        .background(colors.surface)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.Send,
-                        contentDescription = "Kirim pesan",
-                        tint = if (draft.isNotBlank()) MaterialTheme.colorScheme.onPrimary else colors.secondaryInk
+                    Text(
+                        text = "Saluran WhatsApp bersifat hanya-baca di Whisper.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.secondaryInk,
+                        textAlign = TextAlign.Center
                     )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surface)
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        placeholder = { Text("Tulis pesan") },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(22.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = colors.divider,
+                            focusedContainerColor = colors.canvas,
+                            unfocusedContainerColor = colors.canvas
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (draft.isNotBlank()) MaterialTheme.colorScheme.primary
+                                else colors.divider
+                            )
+                            .clickable(
+                                enabled = draft.isNotBlank(),
+                                role = Role.Button
+                            ) {
+                                onSend(draft)
+                                draft = ""
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_send),
+                            contentDescription = "Kirim pesan",
+                            tint = if (draft.isNotBlank()) MaterialTheme.colorScheme.onPrimary else colors.secondaryInk
+                        )
+                    }
                 }
             }
         }
@@ -204,7 +231,11 @@ fun ChatScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Belum ada pesan di percakapan ini.",
+                    text = if (isChannel) {
+                        "Belum ada pembaruan di saluran ini."
+                    } else {
+                        "Belum ada pesan di percakapan ini."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.secondaryInk
                 )
@@ -222,7 +253,7 @@ fun ChatScreen(
                 items(messages, key = { it.id }) { msg ->
                     MessageBubble(
                         message = msg,
-                        showSenderName = isGroup && !msg.isFromMe,
+                        showSenderName = isGroupLike && !msg.isFromMe,
                         onRetry = { onRetryMessage(msg) }
                     )
                 }
@@ -304,11 +335,11 @@ private fun MessageBubble(
                     )
                 )
                 if (message.isFromMe) {
-                    val icon = when (message.status) {
-                        "pending" -> Icons.Outlined.Schedule
-                        "read", "delivered" -> Icons.Outlined.DoneAll
-                        "failed" -> Icons.Outlined.ErrorOutline
-                        else -> Icons.Outlined.Done
+                    val iconRes = when (message.status) {
+                        "pending" -> R.drawable.ic_clock
+                        "read", "delivered" -> R.drawable.ic_done_all
+                        "failed" -> R.drawable.ic_error
+                        else -> R.drawable.ic_done
                     }
                     val tint = when (message.status) {
                         "read" -> colors.readTick
@@ -316,7 +347,7 @@ private fun MessageBubble(
                         else -> colors.secondaryInk
                     }
                     Icon(
-                        imageVector = icon,
+                        painter = painterResource(iconRes),
                         contentDescription = message.status,
                         tint = tint,
                         modifier = Modifier.size(14.dp)

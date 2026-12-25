@@ -10,6 +10,10 @@ use tokio::runtime::Runtime;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::{
+    GroupHierarchy, ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget,
+    ProfilePictureType, SubgroupKind,
+};
 
 struct EngineState {
     runtime: Runtime,
@@ -76,6 +80,16 @@ struct SelfInfo {
     lid: Option<String>,
     #[serde(rename = "pushName")]
     push_name: String,
+}
+
+fn classify_jid(jid: &str) -> &'static str {
+    if jid.ends_with("@newsletter") {
+        "channel"
+    } else if jid.ends_with("@g.us") {
+        "group"
+    } else {
+        "direct"
+    }
 }
 
 fn extract_message_body(message: &wa::Message) -> (String, &'static str) {
@@ -156,6 +170,71 @@ where
     drop(guard);
     f(client, handle, bridge);
     Ok(())
+}
+
+async fn sync_all_metadata(client: Arc<Client>, bridge: CallbackBridge) {
+    match client.groups().list_participating().await {
+        Ok(groups) => {
+            let mut batch = Vec::with_capacity(groups.len());
+            for group in groups {
+                let (category, is_community_parent, parent_jid, is_announcement) =
+                    match &group.hierarchy {
+                        GroupHierarchy::Standalone => ("group", false, String::new(), false),
+                        GroupHierarchy::Community => ("community", true, String::new(), false),
+                        GroupHierarchy::Subgroup { parent, kind } => (
+                            "community",
+                            false,
+                            parent.to_string(),
+                            matches!(kind, SubgroupKind::Announcement),
+                        ),
+                        _ => ("group", false, String::new(), false),
+                    };
+                batch.push(json!({
+                    "jid": group.id.to_string(),
+                    "name": group.subject.unwrap_or_default(),
+                    "category": category,
+                    "isCommunityParent": is_community_parent,
+                    "parentJid": parent_jid,
+                    "isAnnouncement": is_announcement,
+                    "participantCount": group.participant_count.unwrap_or(0)
+                }));
+            }
+            if !batch.is_empty() {
+                bridge.emit(json!({
+                    "type": "groups_meta",
+                    "items": batch
+                }));
+            }
+        }
+        Err(err) => {
+            warn!("failed to list participating groups: {err}");
+        }
+    }
+
+    match client.newsletter().list_subscribed().await {
+        Ok(channels) => {
+            let mut batch = Vec::with_capacity(channels.len());
+            for ch in channels {
+                let avatar = ch.picture_url.or(ch.preview_url).unwrap_or_default();
+                batch.push(json!({
+                    "jid": ch.jid.to_string(),
+                    "name": ch.name,
+                    "description": ch.description.unwrap_or_default(),
+                    "avatarUrl": avatar,
+                    "subscriberCount": ch.subscriber_count
+                }));
+            }
+            if !batch.is_empty() {
+                bridge.emit(json!({
+                    "type": "channels_meta",
+                    "items": batch
+                }));
+            }
+        }
+        Err(err) => {
+            warn!("failed to list subscribed channels: {err}");
+        }
+    }
 }
 
 fn init_logger() {
@@ -291,6 +370,8 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                         "lid": client.lid().map(|j| j.to_string()),
                         "pushName": client.push_name()
                     }));
+                    // Fetch groups, communities, and channels off the callback path.
+                    tokio::spawn(sync_all_metadata(client, b));
                 }
             })
             .on_logged_out(move |info| {
@@ -310,10 +391,13 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                     if body.is_empty() && kind == "unknown" {
                         return;
                     }
+                    let chat_jid = ctx.info.source.chat.to_string();
+                    let category = classify_jid(&chat_jid);
                     b.emit(json!({
                         "type": "message",
                         "id": ctx.info.id.as_str(),
-                        "chatJid": ctx.info.source.chat.to_string(),
+                        "chatJid": chat_jid,
+                        "category": category,
                         "senderJid": ctx.info.source.sender.to_string(),
                         "isFromMe": ctx.info.source.is_from_me,
                         "isGroup": ctx.info.source.is_group,
@@ -344,12 +428,16 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                         }
                         Event::Receipt(receipt) => {
                             let status = match &receipt.r#type {
-                                ReceiptType::Read | ReceiptType::ReadSelf | ReceiptType::Played | ReceiptType::PlayedSelf => "read",
+                                ReceiptType::Read
+                                | ReceiptType::ReadSelf
+                                | ReceiptType::Played
+                                | ReceiptType::PlayedSelf => "read",
                                 ReceiptType::Delivered => "delivered",
                                 ReceiptType::Sent | ReceiptType::Sender => "sent",
                                 _ => return,
                             };
-                            let ids: Vec<&str> = receipt.message_ids.iter().map(|s| s.as_str()).collect();
+                            let ids: Vec<&str> =
+                                receipt.message_ids.iter().map(|s| s.as_str()).collect();
                             b.emit(json!({
                                 "type": "receipt",
                                 "chatJid": receipt.source.chat.to_string(),
@@ -371,10 +459,106 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                                 "activity": activity
                             }));
                         }
-                        Event::HistorySync(_) => {
-                            b.emit(json!({
-                                "type": "history_sync"
-                            }));
+                        Event::ContactUpdate(cu) => {
+                            let full_name = cu.action.full_name.clone().unwrap_or_default();
+                            let first_name = cu.action.first_name.clone().unwrap_or_default();
+                            let name = if !full_name.is_empty() {
+                                full_name
+                            } else {
+                                first_name
+                            };
+                            let jid = cu
+                                .action
+                                .pn_jid
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| cu.jid.to_string());
+                            if !name.is_empty() {
+                                b.emit(json!({
+                                    "type": "contacts_meta",
+                                    "items": [{
+                                        "jid": jid,
+                                        "name": name,
+                                        "pushName": ""
+                                    }]
+                                }));
+                            }
+                        }
+                        Event::HistorySync(sync) => {
+                            b.emit(json!({ "type": "history_sync" }));
+                            let sync_cloned = sync.clone();
+                            let hb = b.clone();
+                            // Inflate and parse history sync off the event worker thread.
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let Some(hs) = sync_cloned.get() else {
+                                    return;
+                                };
+
+                                let mut contacts = Vec::new();
+                                for p in &hs.pushnames {
+                                    let jid = p.id.clone().unwrap_or_default();
+                                    let push_name = p.pushname.clone().unwrap_or_default();
+                                    if !jid.is_empty() && !push_name.is_empty() {
+                                        contacts.push(json!({
+                                            "jid": jid,
+                                            "name": "",
+                                            "pushName": push_name
+                                        }));
+                                    }
+                                }
+                                if !contacts.is_empty() {
+                                    hb.emit(json!({
+                                        "type": "contacts_meta",
+                                        "items": contacts
+                                    }));
+                                }
+
+                                let mut chats = Vec::new();
+                                for conv in &hs.conversations {
+                                    let jid = conv.id.clone();
+                                    if jid.is_empty() || jid == "status@broadcast" {
+                                        continue;
+                                    }
+                                    let is_parent = conv.is_parent_group.unwrap_or(false);
+                                    let parent_jid = conv.parent_group_id.clone().unwrap_or_default();
+                                    let is_announcement = conv.is_default_subgroup.unwrap_or(false);
+                                    let category = if jid.ends_with("@newsletter") {
+                                        "channel"
+                                    } else if is_parent || !parent_jid.is_empty() {
+                                        "community"
+                                    } else if jid.ends_with("@g.us") {
+                                        "group"
+                                    } else {
+                                        "direct"
+                                    };
+                                    let name = conv
+                                        .name
+                                        .clone()
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| conv.display_name.clone().filter(|s| !s.is_empty()))
+                                        .unwrap_or_default();
+                                    let ts_secs = conv
+                                        .last_msg_timestamp
+                                        .or(conv.conversation_timestamp)
+                                        .unwrap_or(0);
+                                    chats.push(json!({
+                                        "jid": jid,
+                                        "name": name,
+                                        "category": category,
+                                        "isCommunityParent": is_parent,
+                                        "parentJid": parent_jid,
+                                        "isAnnouncement": is_announcement,
+                                        "lastMsgAt": ts_secs.saturating_mul(1000),
+                                        "unreadCount": conv.unread_count.unwrap_or(0)
+                                    }));
+                                }
+                                if !chats.is_empty() {
+                                    hb.emit(json!({
+                                        "type": "chats_meta",
+                                        "items": chats
+                                    }));
+                                }
+                            });
                         }
                         _ => {}
                     }
@@ -411,6 +595,62 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
             JNI_FALSE
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeSyncMetadata(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let _ = with_client(|client, handle, bridge| {
+        handle.spawn(sync_all_metadata(client, bridge));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeFetchAvatar(
+    mut env: JNIEnv,
+    _class: JClass,
+    jid_str_j: JString,
+    category_j: JString,
+    is_community_parent: jboolean,
+) {
+    let Ok(jid_str) = read_jstring(&mut env, jid_str_j) else {
+        return;
+    };
+    let category = read_jstring(&mut env, category_j).unwrap_or_else(|_| "direct".to_string());
+    let is_parent = is_community_parent == JNI_TRUE;
+
+    let _ = with_client(|client, handle, bridge| {
+        handle.spawn(async move {
+            // Channel pictures come from newsletter metadata directly.
+            if category == "channel" || jid_str.ends_with("@newsletter") {
+                return;
+            }
+            let Ok(jid) = jid_str.parse::<Jid>() else {
+                return;
+            };
+            let target = if is_parent {
+                ProfilePictureTarget::Community(&jid)
+            } else if jid_str.ends_with("@g.us") {
+                ProfilePictureTarget::Group(&jid)
+            } else {
+                ProfilePictureTarget::Contact(&jid)
+            };
+            let req = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
+            if let Ok(outcome) = client.pictures().lookup(req).await {
+                if let ProfilePictureLookup::Found(pic) = outcome {
+                    if !pic.url.is_empty() {
+                        bridge.emit(json!({
+                            "type": "avatar",
+                            "jid": jid_str,
+                            "url": pic.url
+                        }));
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[unsafe(no_mangle)]

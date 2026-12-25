@@ -23,6 +23,8 @@ object WhisperNative {
     }
 
     external fun nativeInit(dataDir: String, callback: WhisperCallback): Boolean
+    external fun nativeSyncMetadata()
+    external fun nativeFetchAvatar(jid: String, category: String, isCommunityParent: Boolean)
     external fun nativeRequestPairCode(phoneNumber: String)
     external fun nativeSendText(chatJid: String, localId: String, text: String)
     external fun nativeMarkRead(chatJid: String, senderJid: String, messageIdsJson: String)
@@ -30,6 +32,41 @@ object WhisperNative {
     external fun nativeShutdown()
     external fun nativeGetSelfInfo(): String
 }
+
+data class GroupMetaItem(
+    val jid: String,
+    val name: String,
+    val category: String,
+    val isCommunityParent: Boolean,
+    val parentJid: String,
+    val isAnnouncement: Boolean,
+    val participantCount: Int
+)
+
+data class ChannelMetaItem(
+    val jid: String,
+    val name: String,
+    val description: String,
+    val avatarUrl: String,
+    val subscriberCount: Long
+)
+
+data class ChatMetaItem(
+    val jid: String,
+    val name: String,
+    val category: String,
+    val isCommunityParent: Boolean,
+    val parentJid: String,
+    val isAnnouncement: Boolean,
+    val lastMsgAt: Long,
+    val unreadCount: Int
+)
+
+data class ContactMetaItem(
+    val jid: String,
+    val name: String,
+    val pushName: String
+)
 
 sealed interface WhisperEvent {
     data class Status(val state: String, val message: String) : WhisperEvent
@@ -42,6 +79,7 @@ sealed interface WhisperEvent {
     data class Message(
         val id: String,
         val chatJid: String,
+        val category: String,
         val senderJid: String,
         val isFromMe: Boolean,
         val isGroup: Boolean,
@@ -54,8 +92,21 @@ sealed interface WhisperEvent {
     data class SendError(val localId: String, val chatJid: String, val error: String) : WhisperEvent
     data class Receipt(val chatJid: String, val status: String, val messageIds: List<String>) : WhisperEvent
     data class Presence(val chatJid: String, val senderJid: String, val activity: String) : WhisperEvent
+    data class GroupsMeta(val items: List<GroupMetaItem>) : WhisperEvent
+    data class ChannelsMeta(val items: List<ChannelMetaItem>) : WhisperEvent
+    data class ChatsMeta(val items: List<ChatMetaItem>) : WhisperEvent
+    data class ContactsMeta(val items: List<ContactMetaItem>) : WhisperEvent
+    data class Avatar(val jid: String, val url: String) : WhisperEvent
     data object HistorySync : WhisperEvent
     data class Error(val message: String) : WhisperEvent
+}
+
+fun classifyJid(jid: String): String {
+    return when {
+        jid.endsWith("@newsletter") -> "channel"
+        jid.endsWith("@g.us") -> "group"
+        else -> "direct"
+    }
 }
 
 fun parseWhisperEvent(raw: String): WhisperEvent? {
@@ -88,17 +139,22 @@ fun parseWhisperEvent(raw: String): WhisperEvent? {
         "logged_out" -> WhisperEvent.LoggedOut(
             reason = obj.optString("reason")
         )
-        "message" -> WhisperEvent.Message(
-            id = obj.optString("id"),
-            chatJid = obj.optString("chatJid"),
-            senderJid = obj.optString("senderJid"),
-            isFromMe = obj.optBoolean("isFromMe"),
-            isGroup = obj.optBoolean("isGroup"),
-            pushName = obj.optString("pushName"),
-            timestampMs = obj.optLong("timestampMs", System.currentTimeMillis()),
-            body = obj.optString("body"),
-            kind = obj.optString("kind", "text")
-        )
+        "message" -> {
+            val chatJid = obj.optString("chatJid")
+            val category = obj.optString("category").ifBlank { classifyJid(chatJid) }
+            WhisperEvent.Message(
+                id = obj.optString("id"),
+                chatJid = chatJid,
+                category = category,
+                senderJid = obj.optString("senderJid"),
+                isFromMe = obj.optBoolean("isFromMe"),
+                isGroup = obj.optBoolean("isGroup"),
+                pushName = obj.optString("pushName"),
+                timestampMs = obj.optLong("timestampMs", System.currentTimeMillis()),
+                body = obj.optString("body"),
+                kind = obj.optString("kind", "text")
+            )
+        }
         "send_ok" -> WhisperEvent.SendOk(
             localId = obj.optString("localId"),
             messageId = obj.optString("messageId"),
@@ -127,6 +183,94 @@ fun parseWhisperEvent(raw: String): WhisperEvent? {
             senderJid = obj.optString("senderJid"),
             activity = obj.optString("activity")
         )
+        "groups_meta" -> {
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val jid = item.optString("jid")
+                    if (jid.isBlank()) continue
+                    add(
+                        GroupMetaItem(
+                            jid = jid,
+                            name = item.optString("name"),
+                            category = item.optString("category", "group"),
+                            isCommunityParent = item.optBoolean("isCommunityParent", false),
+                            parentJid = item.optString("parentJid"),
+                            isAnnouncement = item.optBoolean("isAnnouncement", false),
+                            participantCount = item.optInt("participantCount", 0)
+                        )
+                    )
+                }
+            }
+            WhisperEvent.GroupsMeta(items)
+        }
+        "channels_meta" -> {
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val jid = item.optString("jid")
+                    if (jid.isBlank()) continue
+                    add(
+                        ChannelMetaItem(
+                            jid = jid,
+                            name = item.optString("name"),
+                            description = item.optString("description"),
+                            avatarUrl = item.optString("avatarUrl"),
+                            subscriberCount = item.optLong("subscriberCount", 0L)
+                        )
+                    )
+                }
+            }
+            WhisperEvent.ChannelsMeta(items)
+        }
+        "chats_meta" -> {
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val jid = item.optString("jid")
+                    if (jid.isBlank()) continue
+                    add(
+                        ChatMetaItem(
+                            jid = jid,
+                            name = item.optString("name"),
+                            category = item.optString("category").ifBlank { classifyJid(jid) },
+                            isCommunityParent = item.optBoolean("isCommunityParent", false),
+                            parentJid = item.optString("parentJid"),
+                            isAnnouncement = item.optBoolean("isAnnouncement", false),
+                            lastMsgAt = item.optLong("lastMsgAt", 0L),
+                            unreadCount = item.optInt("unreadCount", 0)
+                        )
+                    )
+                }
+            }
+            WhisperEvent.ChatsMeta(items)
+        }
+        "contacts_meta" -> {
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val jid = item.optString("jid")
+                    if (jid.isBlank()) continue
+                    add(
+                        ContactMetaItem(
+                            jid = jid,
+                            name = item.optString("name"),
+                            pushName = item.optString("pushName")
+                        )
+                    )
+                }
+            }
+            WhisperEvent.ContactsMeta(items)
+        }
+        "avatar" -> {
+            val jid = obj.optString("jid")
+            val url = obj.optString("url")
+            if (jid.isBlank() || url.isBlank()) null else WhisperEvent.Avatar(jid, url)
+        }
         "history_sync" -> WhisperEvent.HistorySync
         "error" -> WhisperEvent.Error(obj.optString("message"))
         else -> null
@@ -137,6 +281,7 @@ fun formatJidLabel(jid: String): String {
     val user = jid.substringBefore("@")
     val server = jid.substringAfter("@", "")
     return when {
+        server == "newsletter" -> "Saluran $user"
         server == "g.us" -> "Grup $user"
         user.all { it.isDigit() } && user.isNotEmpty() -> "+$user"
         else -> user.ifEmpty { jid }

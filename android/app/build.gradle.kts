@@ -20,11 +20,13 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (findProperty("whisperVersionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = (findProperty("whisperVersionName") as String?) ?: "0.1.0"
+        versionName = (findProperty("whisperVersionName") as String?) ?: "0.2.0"
 
         ndk {
             abiFilters.addAll(requestedAbis)
         }
+        // Strip unused AndroidX locale packs to reduce APK size.
+        resourceConfigurations += listOf("id", "in", "en")
     }
 
     buildTypes {
@@ -39,7 +41,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug key in CI unless a release keystore is supplied via secrets.
             val keystorePath = System.getenv("WHISPER_KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank()) {
                 signingConfig = signingConfigs.create("whisperRelease") {
@@ -70,10 +71,17 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Compress Rust .so inside the APK to cut standalone APK file size significantly.
+            useLegacyPackaging = true
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/*.version",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            )
         }
     }
 }
@@ -81,7 +89,6 @@ android {
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.11.00")
     implementation(composeBom)
-    androidTestImplementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -90,9 +97,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
 
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
 
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")

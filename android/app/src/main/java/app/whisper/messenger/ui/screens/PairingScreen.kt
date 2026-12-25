@@ -17,8 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.whisper.messenger.R
 import app.whisper.messenger.service.ConnectionPhase
 import app.whisper.messenger.service.EngineUiState
 import app.whisper.messenger.ui.components.QrCodeImage
@@ -310,7 +310,7 @@ private fun PhoneTabContent(
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
+                        painter = painterResource(R.drawable.ic_copy),
                         contentDescription = "Salin kode penautan",
                         tint = MaterialTheme.colorScheme.primary
                     )
