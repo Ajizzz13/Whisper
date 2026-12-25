@@ -227,4 +227,80 @@ object MediaFiles {
             dest.exists() && dest.length() > 0L
         }.getOrDefault(false)
     }
+
+    fun stickersDir(context: Context): File = File(context.filesDir, "whisper_stickers").apply { mkdirs() }
+
+    fun copyStickerToLibrary(context: Context, srcPath: String, id: String): String? {
+        val src = File(srcPath)
+        if (!src.exists() || src.length() == 0L) return null
+        val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val dest = File(stickersDir(context), "fav-$safeId.webp")
+        return runCatching {
+            src.copyTo(dest, overwrite = true)
+            dest.absolutePath
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    fun createCustomStickerWebp(
+        context: Context,
+        uri: Uri,
+        stickerId: String,
+        cropSquare: Boolean,
+        meta: StickerMeta
+    ): String? {
+        return runCatching {
+            val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+                sample *= 2
+            }
+            val decoded = BitmapFactory.decodeByteArray(
+                raw,
+                0,
+                raw.size,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return null
+
+            val targetSize = 512
+            val canvasBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(canvasBmp)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+            if (cropSquare) {
+                val side = minOf(decoded.width, decoded.height)
+                val sx = (decoded.width - side) / 2
+                val sy = (decoded.height - side) / 2
+                val srcRect = android.graphics.Rect(sx, sy, sx + side, sy + side)
+                val dstRect = android.graphics.Rect(0, 0, targetSize, targetSize)
+                canvas.drawBitmap(decoded, srcRect, dstRect, paint)
+            } else {
+                val scale = minOf(targetSize.toFloat() / decoded.width, targetSize.toFloat() / decoded.height)
+                val dw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val dh = (decoded.height * scale).toInt().coerceAtLeast(1)
+                val dx = (targetSize - dw) / 2
+                val dy = (targetSize - dh) / 2
+                val dstRect = android.graphics.Rect(dx, dy, dx + dw, dy + dh)
+                canvas.drawBitmap(decoded, null, dstRect, paint)
+            }
+            decoded.recycle()
+
+            val baos = java.io.ByteArrayOutputStream()
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            canvasBmp.compress(format, 82, baos)
+            canvasBmp.recycle()
+
+            val withExif = StickerMetadata.injectExifChunk(baos.toByteArray(), meta)
+            val safeId = stickerId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val dest = File(stickersDir(context), "custom-$safeId.webp")
+            dest.writeBytes(withExif)
+            if (dest.exists() && dest.length() > 0L) dest.absolutePath else null
+        }.getOrNull()
+    }
 }

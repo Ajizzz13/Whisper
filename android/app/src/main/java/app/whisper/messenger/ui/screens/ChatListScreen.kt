@@ -4,9 +4,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.VideoView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -21,6 +24,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +63,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -66,8 +72,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +87,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -90,6 +99,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.whisper.messenger.R
@@ -97,14 +107,20 @@ import app.whisper.messenger.data.ChatCategory
 import app.whisper.messenger.data.ChatEntity
 import app.whisper.messenger.data.ContactEntity
 import app.whisper.messenger.data.ContactResolver
+import app.whisper.messenger.data.StickerEntity
+import app.whisper.messenger.data.StickerMeta
 import app.whisper.messenger.data.StoryEntity
 import app.whisper.messenger.data.ThemeMode
+import app.whisper.messenger.service.ChatPresenceInfo
 import app.whisper.messenger.service.ConnectionPhase
 import app.whisper.messenger.service.EngineUiState
 import app.whisper.messenger.ui.components.AvatarImage
 import app.whisper.messenger.ui.components.LocalMediaImage
-import app.whisper.messenger.ui.components.openLocalMediaExternally
+import app.whisper.messenger.ui.components.StickerInfoSheetContent
+import app.whisper.messenger.ui.components.StickerLibrarySheetContent
 import app.whisper.messenger.ui.theme.LocalWhisperColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -174,6 +190,7 @@ fun ChatListScreen(
     contactsByJid: Map<String, ContactEntity>,
     lidToPn: Map<String, String>,
     stories: List<StoryEntity>,
+    stickers: List<StickerEntity>,
     hasContactsPermission: Boolean,
     syncingMetadata: Boolean,
     themeMode: ThemeMode,
@@ -188,6 +205,8 @@ fun ChatListScreen(
     onMarkStoryViewed: (String) -> Unit,
     onSendStatusText: (text: String, bgArgb: Int) -> Unit,
     onClearStatusNotice: () -> Unit,
+    onRemoveFavoriteSticker: (String) -> Unit,
+    onCreateCustomSticker: (uri: Uri, cropSquare: Boolean, packName: String, author: String, emojisText: String) -> Unit,
     onThemeChange: (ThemeMode) -> Unit,
     onReconnect: () -> Unit,
     onLogout: () -> Unit
@@ -198,6 +217,9 @@ fun ChatListScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showContactsSheet by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showStickersSheet by remember { mutableStateOf(false) }
+    var stickersInitialTab by remember { mutableIntStateOf(0) }
+    var inspectedSticker by remember { mutableStateOf<StickerEntity?>(null) }
     var showCreateStatus by remember { mutableStateOf(false) }
     var activeStoryGroup by remember { mutableStateOf<StoryAuthorGroup?>(null) }
     val collapsedCommunities = remember { mutableStateMapOf<String, Boolean>() }
@@ -303,8 +325,9 @@ fun ChatListScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = colors.surface,
-                    titleContentColor = colors.primaryInk
+                    containerColor = colors.topBar,
+                    titleContentColor = colors.onTopBar,
+                    actionIconContentColor = colors.onTopBar
                 ),
                 title = {
                     if (searchOpen) {
@@ -312,9 +335,19 @@ fun ChatListScreen(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
                             placeholder = {
-                                Text(if (isUpdatesTab) "Cari saluran" else "Cari chat, grup, komunitas")
+                                Text(
+                                    text = if (isUpdatesTab) "Cari saluran" else "Cari chat, grup, komunitas",
+                                    color = colors.onTopBarMuted
+                                )
                             },
                             singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = colors.onTopBar,
+                                unfocusedTextColor = colors.onTopBar,
+                                cursorColor = colors.onTopBar,
+                                focusedBorderColor = colors.onTopBar.copy(alpha = 0.7f),
+                                unfocusedBorderColor = colors.onTopBar.copy(alpha = 0.4f)
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
@@ -322,7 +355,8 @@ fun ChatListScreen(
                             Text(
                                 text = if (isUpdatesTab) "Pembaruan" else "Whisper",
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 20.sp
+                                fontSize = 21.sp,
+                                color = colors.onTopBar
                             )
                             val subtitle = when (engine.phase) {
                                 ConnectionPhase.CONNECTED -> when {
@@ -338,7 +372,7 @@ fun ChatListScreen(
                             Text(
                                 text = subtitle,
                                 fontSize = 12.sp,
-                                color = colors.secondaryInk
+                                color = colors.onTopBarMuted
                             )
                         }
                     }
@@ -359,14 +393,14 @@ fun ChatListScreen(
                                 if (searchOpen) R.drawable.ic_close else R.drawable.ic_search
                             ),
                             contentDescription = if (searchOpen) "Tutup pencarian" else "Cari percakapan",
-                            tint = colors.primaryInk
+                            tint = colors.onTopBar
                         )
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(
                             painter = painterResource(R.drawable.ic_settings),
                             contentDescription = "Buka pengaturan",
-                            tint = colors.primaryInk
+                            tint = colors.onTopBar
                         )
                     }
                 }
@@ -391,12 +425,13 @@ fun ChatListScreen(
                                 badge = {
                                     if (unread > 0) {
                                         Badge(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                            containerColor = colors.accentGreen,
+                                            contentColor = Color(0xFF0B141A)
                                         ) {
                                             Text(
                                                 text = if (unread > 99) "99+" else unread.toString(),
-                                                fontSize = 10.sp
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
                                             )
                                         }
                                     }
@@ -413,13 +448,14 @@ fun ChatListScreen(
                             Text(
                                 text = tab.label,
                                 fontSize = 12.sp,
+                                fontWeight = if (selectedTab == index) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1
                             )
                         },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.primary,
-                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                            indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            selectedTextColor = colors.primaryInk,
+                            indicatorColor = colors.accentGreen.copy(alpha = 0.22f),
                             unselectedIconColor = colors.secondaryInk,
                             unselectedTextColor = colors.secondaryInk
                         )
@@ -650,6 +686,8 @@ fun ChatListScreen(
                                             ChatRow(
                                                 chat = item.chat,
                                                 presence = engine.presenceByChat[item.chat.jid],
+                                                contactsByJid = contactsByJid,
+                                                lidToPn = lidToPn,
                                                 onRequestAvatar = {
                                                     onRequestAvatar(
                                                         avatarTarget,
@@ -672,6 +710,8 @@ fun ChatListScreen(
                                                 subgroups = item.subgroups,
                                                 expanded = !isCollapsed,
                                                 presenceByChat = engine.presenceByChat,
+                                                contactsByJid = contactsByJid,
+                                                lidToPn = lidToPn,
                                                 onToggleExpand = {
                                                     if (item.subgroups.isNotEmpty()) {
                                                         collapsedCommunities[item.parent.jid] = !isCollapsed
@@ -712,6 +752,7 @@ fun ChatListScreen(
             authorAvatarUrl = openGroup.avatarUrl,
             stories = freshStories,
             downloadingMediaIds = engine.downloadingMediaIds,
+            mediaErrors = engine.mediaErrors,
             onMarkViewed = onMarkStoryViewed,
             onDownloadMedia = onDownloadStoryMedia,
             onDismiss = { activeStoryGroup = null }
@@ -766,6 +807,12 @@ fun ChatListScreen(
                 engine = engine,
                 themeMode = themeMode,
                 syncingMetadata = syncingMetadata,
+                stickerCount = stickers.size,
+                onOpenStickers = {
+                    showSettings = false
+                    stickersInitialTab = 0
+                    showStickersSheet = true
+                },
                 onSyncMetadata = onSyncMetadata,
                 onThemeChange = onThemeChange,
                 onReconnect = {
@@ -775,6 +822,55 @@ fun ChatListScreen(
                 onLogout = {
                     showSettings = false
                     onLogout()
+                }
+            )
+        }
+    }
+
+    if (showStickersSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showStickersSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.surface
+        ) {
+            StickerLibrarySheetContent(
+                stickers = stickers,
+                canSendToChat = false,
+                initialTab = stickersInitialTab,
+                onSendSticker = { },
+                onInspectSticker = { sticker -> inspectedSticker = sticker },
+                onCreateSticker = { uri, cropSquare, packName, author, emojisText, _ ->
+                    onCreateCustomSticker(uri, cropSquare, packName, author, emojisText)
+                    stickersInitialTab = 0
+                }
+            )
+        }
+    }
+
+    val stickerDetail = inspectedSticker
+    if (stickerDetail != null) {
+        val stillFav = stickers.any { it.id == stickerDetail.id }
+        ModalBottomSheet(
+            onDismissRequest = { inspectedSticker = null },
+            containerColor = colors.surface
+        ) {
+            StickerInfoSheetContent(
+                filePath = stickerDetail.localPath,
+                isAnimated = stickerDetail.isAnimated,
+                isFavorite = stillFav,
+                overrideMeta = StickerMeta(
+                    packId = stickerDetail.packId,
+                    packName = stickerDetail.packName,
+                    author = stickerDetail.author,
+                    emojis = stickerDetail.emojis.split(" ").filter { it.isNotBlank() }
+                ),
+                canSendToChat = false,
+                onToggleFavorite = {
+                    if (stillFav) {
+                        onRemoveFavoriteSticker(stickerDetail.id)
+                        inspectedSticker = null
+                    }
                 }
             )
         }
@@ -841,7 +937,7 @@ private fun StoriesStripSection(
             items(storyGroups, key = { it.key }) { group ->
                 val ringColor = when {
                     group.isFromMe -> colors.divider
-                    group.hasUnviewed -> MaterialTheme.colorScheme.primary
+                    group.hasUnviewed -> colors.accentGreen
                     else -> colors.divider
                 }
                 Column(
@@ -896,11 +992,11 @@ private fun StoryViewerDialog(
     authorAvatarUrl: String,
     stories: List<StoryEntity>,
     downloadingMediaIds: Set<String>,
+    mediaErrors: Map<String, String>,
     onMarkViewed: (String) -> Unit,
     onDownloadMedia: (StoryEntity) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
     var index by remember { mutableIntStateOf(0) }
     val safeIndex = index.coerceIn(0, (stories.size - 1).coerceAtLeast(0))
     val current = stories.getOrNull(safeIndex) ?: run {
@@ -908,18 +1004,56 @@ private fun StoryViewerDialog(
         return
     }
 
-    LaunchedEffect(current.id) {
-        onMarkViewed(current.id)
-    }
+    var isPaused by remember { mutableStateOf(false) }
+    var videoProgress by remember(current.id) { mutableFloatStateOf(0f) }
+    var videoPlaybackError by remember(current.id) { mutableStateOf<String?>(null) }
+    var videoPrepared by remember(current.id) { mutableStateOf(false) }
+    val staticProgress = remember(current.id) { Animatable(0f) }
 
-    val bgColor = remember(current.bgArgb, current.kind) {
-        if (current.kind == "text" && current.bgArgb != 0) Color(current.bgArgb)
-        else Color(0xFF121817)
-    }
     val localExists = remember(current.mediaLocalPath) {
         current.mediaLocalPath.isNotBlank() && File(current.mediaLocalPath).exists()
     }
     val isDownloading = current.id in downloadingMediaIds
+    val mediaError = mediaErrors[current.id] ?: videoPlaybackError
+    val needsMediaDownload = (current.kind == "image" || current.kind == "video") && !localExists
+
+    LaunchedEffect(current.id) {
+        onMarkViewed(current.id)
+    }
+
+    // Automatically download story media when opened so users stream inline without manual clicks.
+    LaunchedEffect(current.id, needsMediaDownload, isDownloading, mediaErrors[current.id]) {
+        if (needsMediaDownload && !isDownloading && mediaErrors[current.id] == null) {
+            onDownloadMedia(current)
+        }
+    }
+
+    // Advance text & image stories automatically over 5 seconds; pause when pressed or loading.
+    LaunchedEffect(current.id, current.kind, localExists, isPaused) {
+        val readyForTimer = current.kind == "text" || (current.kind == "image" && localExists)
+        if (!readyForTimer) return@LaunchedEffect
+        if (isPaused) {
+            staticProgress.stop()
+            return@LaunchedEffect
+        }
+        val remaining = (1f - staticProgress.value).coerceIn(0f, 1f)
+        val durationMs = (remaining * 5000f).toInt().coerceAtLeast(120)
+        staticProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = durationMs, easing = LinearEasing)
+        )
+        if (staticProgress.value >= 0.999f) {
+            if (safeIndex < stories.lastIndex) index = safeIndex + 1
+            else onDismiss()
+        }
+    }
+
+    val bgColor = remember(current.bgArgb, current.kind) {
+        if (current.kind == "text" && current.bgArgb != 0) Color(current.bgArgb)
+        else Color(0xFF0B141A)
+    }
+
+    val activeProgress = if (current.kind == "video") videoProgress else staticProgress.value
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -930,15 +1064,39 @@ private fun StoryViewerDialog(
                 .fillMaxSize()
                 .background(bgColor)
         ) {
-            // Center content
+            // Native streaming content + WhatsApp-style tap left/right & hold-to-pause gesture layer.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable(role = Role.Button) {
-                        if (safeIndex < stories.lastIndex) index = safeIndex + 1
-                        else onDismiss()
-                    }
-                    .padding(horizontal = 24.dp, vertical = 84.dp),
+                    .pointerInput(safeIndex, stories.size) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downTime = System.currentTimeMillis()
+                            var pausedByHold = false
+                            while (true) {
+                                val event = awaitPointerEvent(
+                                    pass = androidx.compose.ui.input.pointer.PointerEventPass.Main
+                                )
+                                val heldMs = System.currentTimeMillis() - downTime
+                                if (!pausedByHold && heldMs >= 180L) {
+                                    pausedByHold = true
+                                    isPaused = true
+                                }
+                                if (event.changes.none { it.pressed }) break
+                            }
+                            if (pausedByHold) {
+                                isPaused = false
+                            } else {
+                                val tapX = down.position.x
+                                if (tapX < size.width * 0.30f) {
+                                    if (safeIndex > 0) index = safeIndex - 1
+                                } else {
+                                    if (safeIndex < stories.lastIndex) index = safeIndex + 1
+                                    else onDismiss()
+                                }
+                            }
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 when {
@@ -947,42 +1105,56 @@ private fun StoryViewerDialog(
                             filePath = current.mediaLocalPath,
                             contentDescription = current.body.ifBlank { "Foto status" },
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(top = 72.dp, bottom = 52.dp)
                         )
                     }
-                    current.kind == "video" && localExists -> {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_play),
-                                contentDescription = "Putar video status",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clickable(role = Role.Button) {
-                                        openLocalMediaExternally(context, current.mediaLocalPath, "video/mp4")
-                                    }
-                            )
-                            Text(
-                                text = current.body.ifBlank { "Ketuk ikon untuk memutar video status" },
-                                color = Color.White,
-                                textAlign = TextAlign.Center
-                            )
+                    current.kind == "video" && localExists && videoPlaybackError == null -> {
+                        StoryVideoPlayer(
+                            filePath = current.mediaLocalPath,
+                            storyId = current.id,
+                            paused = isPaused,
+                            onPrepared = { videoPrepared = true },
+                            onProgress = { progress -> videoProgress = progress },
+                            onComplete = {
+                                if (safeIndex < stories.lastIndex) index = safeIndex + 1
+                                else onDismiss()
+                            },
+                            onError = { msg -> videoPlaybackError = msg },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(top = 68.dp, bottom = 52.dp)
+                        )
+                        if (!videoPrepared) {
+                            CircularProgressIndicator(color = Color.White)
                         }
                     }
-                    (current.kind == "image" || current.kind == "video") && !localExists -> {
+                    needsMediaDownload || videoPlaybackError != null -> {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(horizontal = 28.dp)
                         ) {
-                            if (isDownloading) {
+                            if (isDownloading || (needsMediaDownload && mediaError == null)) {
                                 CircularProgressIndicator(color = Color.White)
-                                Text("Mengunduh status...", color = Color.White)
+                                Text(
+                                    text = if (current.kind == "video") "Memuat video status..." else "Memuat foto status...",
+                                    color = Color.White
+                                )
                             } else {
-                                OutlinedButton(onClick = { onDownloadMedia(current) }) {
-                                    Text("Unduh Media Status", color = Color.White)
+                                Text(
+                                    text = mediaError ?: "Gagal memuat media status",
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        videoPlaybackError = null
+                                        onDownloadMedia(current)
+                                    }
+                                ) {
+                                    Text("Coba Lagi", color = Color.White)
                                 }
                             }
                         }
@@ -994,26 +1166,33 @@ private fun StoryViewerDialog(
                             fontSize = 24.sp,
                             lineHeight = 32.sp,
                             fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 84.dp)
                         )
                     }
                 }
             }
 
-            // Header bar with progress segments
+            // Header bar with animated progress segments
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .padding(horizontal = 16.dp, vertical = 16.dp)
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     stories.forEachIndexed { idx, _ ->
+                        val segmentProgress = when {
+                            idx < safeIndex -> 1f
+                            idx == safeIndex -> activeProgress
+                            else -> 0f
+                        }
                         LinearProgressIndicator(
-                            progress = { if (idx <= safeIndex) 1f else 0f },
+                            progress = { segmentProgress },
                             color = Color.White,
                             trackColor = Color.White.copy(alpha = 0.35f),
                             modifier = Modifier
@@ -1023,7 +1202,7 @@ private fun StoryViewerDialog(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -1046,7 +1225,7 @@ private fun StoryViewerDialog(
                         )
                         Text(
                             text = formatTimestamp(current.timestampMs),
-                            color = Color.White.copy(alpha = 0.8f),
+                            color = Color.White.copy(alpha = 0.82f),
                             fontSize = 12.sp
                         )
                     }
@@ -1059,7 +1238,12 @@ private fun StoryViewerDialog(
                     }
                 }
             }
-            if (current.kind == "image" && current.body.isNotBlank() && current.body != "Foto") {
+
+            val showCaption = (current.kind == "image" || current.kind == "video") &&
+                current.body.isNotBlank() &&
+                current.body != "Foto" &&
+                current.body != "Video"
+            if (showCaption) {
                 Text(
                     text = current.body,
                     color = Color.White,
@@ -1068,12 +1252,75 @@ private fun StoryViewerDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(Color.Black.copy(alpha = 0.55f))
                         .padding(horizontal = 20.dp, vertical = 14.dp)
                 )
             }
         }
     }
+}
+
+@Composable
+private fun StoryVideoPlayer(
+    filePath: String,
+    storyId: String,
+    paused: Boolean,
+    onPrepared: () -> Unit,
+    onProgress: (Float) -> Unit,
+    onComplete: () -> Unit,
+    onError: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var videoViewRef by remember(storyId) { mutableStateOf<VideoView?>(null) }
+
+    LaunchedEffect(videoViewRef, paused, storyId) {
+        val vv = videoViewRef ?: return@LaunchedEffect
+        if (paused) {
+            runCatching { if (vv.isPlaying) vv.pause() }
+        } else {
+            runCatching { vv.start() }
+            while (isActive) {
+                val dur = runCatching { vv.duration }.getOrDefault(0)
+                val pos = runCatching { vv.currentPosition }.getOrDefault(0)
+                if (dur > 0) {
+                    onProgress((pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f))
+                }
+                delay(50L)
+            }
+        }
+    }
+
+    DisposableEffect(storyId) {
+        onDispose {
+            runCatching { videoViewRef?.stopPlayback() }
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            VideoView(ctx).apply {
+                setVideoPath(filePath)
+                setOnPreparedListener { mp ->
+                    mp.isLooping = false
+                    onPrepared()
+                    if (!paused) start()
+                }
+                setOnCompletionListener {
+                    onProgress(1f)
+                    onComplete()
+                }
+                setOnErrorListener { _, _, _ ->
+                    onError("Video status tidak dapat diputar di perangkat ini.")
+                    true
+                }
+                videoViewRef = this
+            }
+        },
+        update = { view ->
+            videoViewRef = view
+        },
+        modifier = modifier
+    )
 }
 
 @Composable
@@ -1334,7 +1581,9 @@ private fun CommunityBlock(
     parent: ChatEntity,
     subgroups: List<ChatEntity>,
     expanded: Boolean,
-    presenceByChat: Map<String, String>,
+    presenceByChat: Map<String, ChatPresenceInfo>,
+    contactsByJid: Map<String, ContactEntity>,
+    lidToPn: Map<String, String>,
     onToggleExpand: () -> Unit,
     onOpenChat: (String) -> Unit,
     onRequestAvatar: (jid: String, category: String, isCommunityParent: Boolean) -> Unit
@@ -1475,28 +1724,29 @@ private fun CommunityBlock(
                                 )
                             }
                             Spacer(modifier = Modifier.height(2.dp))
-                            val presence = presenceByChat[subgroup.jid]
+                            val presenceLabel = ContactResolver.formatPresenceLabel(
+                                presence = presenceByChat[subgroup.jid],
+                                isGroupLike = true,
+                                contactsByJid = contactsByJid,
+                                lidToPn = lidToPn
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (presence == null && subgroup.lastFromMe && subgroup.lastMessage.isNotEmpty()) {
+                                if (presenceLabel == null && subgroup.lastFromMe && subgroup.lastMessage.isNotEmpty()) {
                                     StatusTick(status = subgroup.lastStatus)
                                     Spacer(modifier = Modifier.width(4.dp))
                                 }
-                                val preview = when (presence) {
-                                    "typing" -> "sedang mengetik..."
-                                    "recording" -> "merekam pesan suara..."
-                                    else -> when {
-                                        subgroup.lastMessage.isNotEmpty() -> subgroup.lastMessage
-                                        subgroup.isAnnouncement -> "Pengumuman komunitas"
-                                        else -> "Belum ada pesan"
-                                    }
+                                val preview = presenceLabel ?: when {
+                                    subgroup.lastMessage.isNotEmpty() -> subgroup.lastMessage
+                                    subgroup.isAnnouncement -> "Pengumuman komunitas"
+                                    else -> "Belum ada pesan"
                                 }
                                 Text(
                                     text = preview,
                                     fontSize = 13.sp,
-                                    color = if (presence != null) {
+                                    color = if (presenceLabel != null) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         colors.secondaryInk
@@ -1528,7 +1778,9 @@ private fun CommunityBlock(
 @Composable
 private fun ChatRow(
     chat: ChatEntity,
-    presence: String?,
+    presence: ChatPresenceInfo?,
+    contactsByJid: Map<String, ContactEntity> = emptyMap(),
+    lidToPn: Map<String, String> = emptyMap(),
     onRequestAvatar: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -1604,24 +1856,26 @@ private fun ChatRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (presence == null && chat.lastFromMe && chat.lastMessage.isNotEmpty() && !isChannel) {
+                val presenceLabel = ContactResolver.formatPresenceLabel(
+                    presence = presence,
+                    isGroupLike = chat.category == ChatCategory.GROUP || chat.category == ChatCategory.COMMUNITY,
+                    contactsByJid = contactsByJid,
+                    lidToPn = lidToPn
+                )
+                if (presenceLabel == null && chat.lastFromMe && chat.lastMessage.isNotEmpty() && !isChannel) {
                     StatusTick(status = chat.lastStatus)
                     Spacer(modifier = Modifier.width(4.dp))
                 }
-                val preview = when (presence) {
-                    "typing" -> "sedang mengetik..."
-                    "recording" -> "merekam pesan suara..."
-                    else -> when {
-                        chat.lastMessage.isNotEmpty() -> chat.lastMessage
-                        isChannel && chat.subtitle.isNotBlank() -> chat.subtitle
-                        chat.isCommunityParent -> "Komunitas"
-                        else -> "Belum ada pesan"
-                    }
+                val preview = presenceLabel ?: when {
+                    chat.lastMessage.isNotEmpty() -> chat.lastMessage
+                    isChannel && chat.subtitle.isNotBlank() -> chat.subtitle
+                    chat.isCommunityParent -> "Komunitas"
+                    else -> "Belum ada pesan"
                 }
                 Text(
                     text = preview,
                     fontSize = 14.sp,
-                    color = if (presence != null) MaterialTheme.colorScheme.primary else colors.secondaryInk,
+                    color = if (presenceLabel != null) MaterialTheme.colorScheme.primary else colors.secondaryInk,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -1637,9 +1891,10 @@ private fun ChatRow(
 
 @Composable
 private fun UnreadPill(count: Int) {
+    val colors = LocalWhisperColors.current
     Box(
         modifier = Modifier
-            .background(MaterialTheme.colorScheme.primary, CircleShape)
+            .background(colors.accentGreen, CircleShape)
             .padding(horizontal = 7.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -1647,8 +1902,8 @@ private fun UnreadPill(count: Int) {
             text = if (count > 99) "99+" else count.toString(),
             style = TextStyle(
                 fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onPrimary,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF0B141A),
                 fontFeatureSettings = "tnum"
             )
         )
@@ -1887,6 +2142,8 @@ private fun SettingsSheetContent(
     engine: EngineUiState,
     themeMode: ThemeMode,
     syncingMetadata: Boolean,
+    stickerCount: Int,
+    onOpenStickers: () -> Unit,
     onSyncMetadata: () -> Unit,
     onThemeChange: (ThemeMode) -> Unit,
     onReconnect: () -> Unit,
@@ -1921,6 +2178,39 @@ private fun SettingsSheetContent(
 
         HorizontalDivider(color = colors.divider)
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.elevatedSurface)
+                .clickable(role = Role.Button, onClick = onOpenStickers)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_sticker),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Stiker & Pembuat Stiker",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.primaryInk
+                )
+                Text(
+                    text = "$stickerCount favorit · buat stiker baru dengan info paket & pembuat",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryInk
+                )
+            }
+        }
+
+        HorizontalDivider(color = colors.divider)
+
         Text(
             text = "Notifikasi & Latar Belakang",
             style = MaterialTheme.typography.titleSmall,
@@ -1928,9 +2218,9 @@ private fun SettingsSheetContent(
         )
         Text(
             text = if (isBatteryUnrestricted) {
-                "Koneksi latar belakang diizinkan tanpa pembatasan baterai."
+                "Koneksi latar belakang aktif tanpa notifikasi permanen dan bebas pembatasan baterai."
             } else {
-                "WhatsApp resmi memakai push FCM dari Meta yang tidak tersedia untuk klien tidak resmi. Izinkan koneksi latar belakang agar notifikasi tetap masuk saat layar mati."
+                "Whisper tidak lagi memakai notifikasi permanen. Izinkan akses tanpa pembatasan baterai agar koneksi tetap terjaga di latar belakang untuk notifikasi pesan masuk."
             },
             style = MaterialTheme.typography.bodySmall,
             color = colors.secondaryInk

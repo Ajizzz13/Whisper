@@ -403,6 +403,65 @@ fn extract_message_payload(message: &wa::Message) -> (String, &'static str, Stri
     (String::new(), "unknown", String::new(), 0)
 }
 
+fn extract_context_info<'a>(message: &'a wa::Message) -> Option<&'a wa::ContextInfo> {
+    let base = message.get_base_message();
+    if let Some(ext) = base.extended_text_message.as_option() {
+        if let Some(ctx) = ext.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    if let Some(img) = base.image_message.as_option() {
+        if let Some(ctx) = img.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    if let Some(vid) = base.video_message.as_option() {
+        if let Some(ctx) = vid.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    if let Some(st) = base.sticker_message.as_option() {
+        if let Some(ctx) = st.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    if let Some(aud) = base.audio_message.as_option() {
+        if let Some(ctx) = aud.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    if let Some(doc) = base.document_message.as_option() {
+        if let Some(ctx) = doc.context_info.as_option() {
+            return Some(ctx);
+        }
+    }
+    None
+}
+
+fn extract_message_context(message: &wa::Message) -> (String, String, String, Vec<String>) {
+    let Some(ctx) = extract_context_info(message) else {
+        return (String::new(), String::new(), String::new(), Vec::new());
+    };
+    let quoted_id = ctx.stanza_id.clone().unwrap_or_default();
+    let quoted_sender = ctx
+        .participant
+        .as_deref()
+        .map(bare_jid)
+        .unwrap_or_default();
+    let quoted_body = ctx
+        .quoted_message
+        .as_option()
+        .map(|qm| extract_message_payload(qm).0)
+        .unwrap_or_default();
+    let mentions: Vec<String> = ctx
+        .mentioned_jid
+        .iter()
+        .map(|s| bare_jid(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (quoted_id, quoted_sender, quoted_body, mentions)
+}
+
 async fn resolve_lid_to_pn(client: &Client, raw_jid: &str) -> String {
     let clean = bare_jid(raw_jid);
     if !clean.ends_with("@lid") {
@@ -749,6 +808,8 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                         return;
                     }
 
+                    let (quoted_id, quoted_sender, quoted_body, mentioned_jids) =
+                        extract_message_context(&ctx.message);
                     let category = classify_jid(&chat_raw);
                     b.emit(json!({
                         "type": "message",
@@ -763,7 +824,11 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeIni
                         "timestampMs": ctx.info.timestamp.as_millis(),
                         "body": body,
                         "kind": kind,
-                        "mediaMeta": media_meta
+                        "mediaMeta": media_meta,
+                        "quotedId": quoted_id,
+                        "quotedSenderJid": quoted_sender,
+                        "quotedBody": quoted_body,
+                        "mentionedJids": mentioned_jids
                     }));
                 }
             })
@@ -1636,6 +1701,10 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeSen
     chat_jid: JString,
     local_id: JString,
     text: JString,
+    quoted_id_j: JString,
+    quoted_sender_j: JString,
+    quoted_text_j: JString,
+    mentioned_jids_json_j: JString,
 ) {
     let jid_str = match read_jstring(&mut env, chat_jid) {
         Ok(s) => bare_jid(&s),
@@ -1658,6 +1727,18 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeSen
             return;
         }
     };
+    let quoted_id = read_jstring(&mut env, quoted_id_j).unwrap_or_default();
+    let quoted_sender = read_jstring(&mut env, quoted_sender_j)
+        .map(|s| bare_jid(&s))
+        .unwrap_or_default();
+    let quoted_text = read_jstring(&mut env, quoted_text_j).unwrap_or_default();
+    let mentioned_raw = read_jstring(&mut env, mentioned_jids_json_j).unwrap_or_default();
+    let mentioned_jids: Vec<String> = serde_json::from_str::<Vec<String>>(&mentioned_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| bare_jid(&s))
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let res = with_client(|client, handle, bridge| {
         handle.spawn(async move {
@@ -1674,7 +1755,31 @@ pub extern "system" fn Java_app_whisper_messenger_bridge_WhisperNative_nativeSen
                 }
             };
 
-            match client.send_text(jid, body).await {
+            let send_res = if !quoted_id.is_empty() || !mentioned_jids.is_empty() {
+                let mut ctx = wa::ContextInfo::default();
+                if !quoted_id.is_empty() {
+                    ctx.stanza_id = Some(quoted_id);
+                    if !quoted_sender.is_empty() {
+                        ctx.participant = Some(quoted_sender);
+                    }
+                    let mut quoted_msg = wa::Message::default();
+                    quoted_msg.conversation = Some(quoted_text);
+                    ctx.quoted_message = MessageField::some(quoted_msg);
+                }
+                if !mentioned_jids.is_empty() {
+                    ctx.mentioned_jid = mentioned_jids;
+                }
+                let mut ext = wa::message::ExtendedTextMessage::default();
+                ext.text = Some(body);
+                ext.context_info = MessageField::some(ctx);
+                let mut msg = wa::Message::default();
+                msg.extended_text_message = MessageField::some(ext);
+                client.send_message(jid, msg).await
+            } else {
+                client.send_text(jid, body).await
+            };
+
+            match send_res {
                 Ok(sent) => {
                     bridge.emit(json!({
                         "type": "send_ok",

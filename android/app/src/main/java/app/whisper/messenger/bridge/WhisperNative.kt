@@ -40,7 +40,15 @@ object WhisperNative {
     )
     external fun nativeSendStatusText(localId: String, text: String, bgArgb: Int, recipientsJson: String)
     external fun nativeRequestPairCode(phoneNumber: String)
-    external fun nativeSendText(chatJid: String, localId: String, text: String)
+    external fun nativeSendText(
+        chatJid: String,
+        localId: String,
+        text: String,
+        quotedId: String,
+        quotedSender: String,
+        quotedText: String,
+        mentionedJidsJson: String
+    )
     external fun nativeMarkRead(chatJid: String, senderJid: String, messageIdsJson: String)
     external fun nativeLogout()
     external fun nativeShutdown()
@@ -107,7 +115,11 @@ sealed interface WhisperEvent {
         val timestampMs: Long,
         val body: String,
         val kind: String,
-        val mediaMeta: String
+        val mediaMeta: String,
+        val quotedId: String = "",
+        val quotedSenderJid: String = "",
+        val quotedBody: String = "",
+        val mentionedJidsJson: String = ""
     ) : WhisperEvent
     data class Story(
         val id: String,
@@ -199,7 +211,11 @@ fun parseWhisperEvent(raw: String): WhisperEvent? {
                 timestampMs = obj.optLong("timestampMs", System.currentTimeMillis()),
                 body = obj.optString("body"),
                 kind = obj.optString("kind", "text"),
-                mediaMeta = obj.optString("mediaMeta")
+                mediaMeta = obj.optString("mediaMeta"),
+                quotedId = obj.optString("quotedId"),
+                quotedSenderJid = bareJid(obj.optString("quotedSenderJid")),
+                quotedBody = obj.optString("quotedBody"),
+                mentionedJidsJson = obj.optJSONArray("mentionedJids")?.toString().orEmpty()
             )
         }
         "story" -> WhisperEvent.Story(

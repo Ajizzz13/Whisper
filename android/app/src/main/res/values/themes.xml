@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Whisper" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Whisper" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/whisper_green_dark</item>
+        <item name="android:colorPrimaryDark">@color/whisper_green_dark</item>
+        <item name="android:colorAccent">@color/whisper_green_accent</item>
+        <item name="android:windowBackground">@color/whisper_white</item>
+    </style>
 </resources>

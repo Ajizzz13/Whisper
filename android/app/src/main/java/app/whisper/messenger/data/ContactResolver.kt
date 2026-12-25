@@ -76,4 +76,32 @@ object ContactResolver {
         if (trimmed.all { it.isDigit() } && trimmed.length >= 7) return true
         return false
     }
+
+    fun formatPresenceLabel(
+        presence: app.whisper.messenger.service.ChatPresenceInfo?,
+        isGroupLike: Boolean,
+        contactsByJid: Map<String, ContactEntity>,
+        lidToPn: Map<String, String>
+    ): String? {
+        if (presence == null) return null
+        val verb = when (presence.activity) {
+            "typing" -> "sedang mengetik..."
+            "recording" -> "merekam pesan suara..."
+            else -> return null
+        }
+        if (!isGroupLike || presence.senderJid.isBlank() || presence.senderJid.endsWith("@g.us")) {
+            return verb
+        }
+        val name = resolveDisplayName(
+            rawJid = presence.senderJid,
+            fallbackPushName = "",
+            contactsByJid = contactsByJid,
+            lidToPn = lidToPn
+        )
+        return if (name.isNotBlank() && name != "Kontak WhatsApp") {
+            "$name $verb"
+        } else {
+            verb
+        }
+    }
 }

@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Whisper</string>
-    <string name="notification_channel_sync">Koneksi Whisper</string>
     <string name="notification_channel_messages">Pesan Masuk</string>
 </resources>

@@ -21,26 +21,17 @@ class WhisperApp : Application() {
 
     private fun createNotificationChannels() {
         val manager = getSystemService(NotificationManager::class.java)
-        val syncChannel = NotificationChannel(
-            CHANNEL_SYNC,
-            getString(R.string.notification_channel_sync),
-            NotificationManager.IMPORTANCE_MIN
-        ).apply {
-            setShowBadge(false)
-            setSound(null, null)
-            enableVibration(false)
-        }
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_SYNC) }
         val msgChannel = NotificationChannel(
             CHANNEL_MESSAGES,
             getString(R.string.notification_channel_messages),
             NotificationManager.IMPORTANCE_HIGH
         )
-        manager.createNotificationChannel(syncChannel)
         manager.createNotificationChannel(msgChannel)
     }
 
     companion object {
-        const val CHANNEL_SYNC = "whisper_sync"
+        private const val LEGACY_CHANNEL_SYNC = "whisper_sync"
         const val CHANNEL_MESSAGES = "whisper_messages"
     }
 }

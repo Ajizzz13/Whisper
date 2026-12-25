@@ -18,6 +18,9 @@ import app.whisper.messenger.data.ContactResolver
 import app.whisper.messenger.data.DeviceContactsLoader
 import app.whisper.messenger.data.MediaFiles
 import app.whisper.messenger.data.MessageEntity
+import app.whisper.messenger.data.StickerEntity
+import app.whisper.messenger.data.StickerMeta
+import app.whisper.messenger.data.StickerMetadata
 import app.whisper.messenger.data.StoryEntity
 import app.whisper.messenger.data.ThemeMode
 import app.whisper.messenger.service.EngineUiState
@@ -49,6 +52,7 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
     private val lidPnDao = app.database.lidPnDao()
     private val messageDao = app.database.messageDao()
     private val storyDao = app.database.storyDao()
+    private val stickerDao = app.database.stickerDao()
     private val requestedAvatars = ConcurrentHashMap.newKeySet<String>()
     private val requestedLids = ConcurrentHashMap.newKeySet<String>()
 
@@ -106,6 +110,14 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
 
     val stories: StateFlow<List<StoryEntity>> = storyDao
         .observeRecent(System.currentTimeMillis() - STORY_TTL_MS)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            emptyList()
+        )
+
+    val stickers: StateFlow<List<StickerEntity>> = stickerDao
+        .observeAll()
         .stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
@@ -491,12 +503,28 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         return null
     }
 
-    fun sendMessage(chatJid: String, rawText: String) {
+    fun sendMessage(
+        chatJid: String,
+        rawText: String,
+        quotedMessage: MessageEntity? = null,
+        quotedSenderLabel: String = "",
+        mentionedJids: List<String> = emptyList()
+    ) {
         if (chatJid.endsWith("@newsletter")) return
         val text = rawText.trim()
         if (text.isEmpty()) return
         val localId = "local-${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
+        val quotedId = quotedMessage?.id.orEmpty()
+        val quotedSenderJid = if (quotedMessage != null) {
+            if (quotedMessage.isFromMe) WhisperEngineHub.state.value.selfPn.orEmpty()
+            else quotedMessage.senderJid
+        } else {
+            ""
+        }
+        val quotedBody = quotedMessage?.body.orEmpty()
+        val cleanMentions = mentionedJids.map { bareJid(it) }.filter { it.isNotBlank() }.distinct()
+        val mentionsJson = if (cleanMentions.isEmpty()) "" else JSONArray(cleanMentions).toString()
         viewModelScope.launch(Dispatchers.IO) {
             messageDao.upsert(
                 MessageEntity(
@@ -508,7 +536,12 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                     body = text,
                     kind = "text",
                     timestampMs = now,
-                    status = "pending"
+                    status = "pending",
+                    quotedId = quotedId,
+                    quotedSenderJid = quotedSenderJid,
+                    quotedSenderName = quotedSenderLabel,
+                    quotedBody = quotedBody,
+                    mentionedJidsJson = mentionsJson
                 )
             )
             val existing = chatDao.getByJid(chatJid)
@@ -533,7 +566,184 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
                     lastScrollOffsetPx = 0
                 )
             )
-            WhisperNative.nativeSendText(chatJid, localId, text)
+            WhisperNative.nativeSendText(
+                chatJid = chatJid,
+                localId = localId,
+                text = text,
+                quotedId = quotedId,
+                quotedSender = quotedSenderJid,
+                quotedText = quotedBody,
+                mentionedJidsJson = mentionsJson
+            )
+        }
+    }
+
+    fun sendSavedSticker(chatJid: String, sticker: StickerEntity) {
+        if (chatJid.endsWith("@newsletter")) return
+        val localId = "local-${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = java.io.File(sticker.filePath)
+            if (!file.exists()) {
+                WhisperEngineHub.setStatusNotice("File stiker tidak ditemukan.")
+                return@launch
+            }
+            val metaJson = JSONObject().apply {
+                put("kind", "sticker")
+                put("mimetype", "image/webp")
+                put("file_name", "stiker.webp")
+                put("duration_secs", 0)
+                put("is_animated", sticker.isAnimated)
+            }.toString()
+            messageDao.upsert(
+                MessageEntity(
+                    id = localId,
+                    chatJid = chatJid,
+                    senderJid = "",
+                    senderName = "",
+                    isFromMe = true,
+                    body = "Stiker",
+                    kind = "sticker",
+                    timestampMs = now,
+                    status = "pending",
+                    mediaMetaJson = metaJson,
+                    mediaLocalPath = sticker.filePath
+                )
+            )
+            val existing = chatDao.getByJid(chatJid)
+            val category = existing?.category ?: classifyJid(chatJid)
+            chatDao.upsert(
+                ChatEntity(
+                    jid = chatJid,
+                    displayName = existing?.displayName?.ifBlank { formatJidLabel(chatJid) } ?: formatJidLabel(chatJid),
+                    isGroup = existing?.isGroup ?: (category == ChatCategory.GROUP || category == ChatCategory.COMMUNITY),
+                    category = category,
+                    parentJid = existing?.parentJid.orEmpty(),
+                    isCommunityParent = existing?.isCommunityParent ?: false,
+                    isAnnouncement = existing?.isAnnouncement ?: false,
+                    avatarUrl = existing?.avatarUrl.orEmpty(),
+                    subtitle = existing?.subtitle.orEmpty(),
+                    lastMessage = "Stiker",
+                    lastMessageAt = now,
+                    lastFromMe = true,
+                    lastStatus = "pending",
+                    unreadCount = 0,
+                    lastScrollMessageId = "",
+                    lastScrollOffsetPx = 0
+                )
+            )
+            if (WhisperNative.ensureLoaded()) {
+                WhisperNative.nativeSendMedia(
+                    chatJid = chatJid,
+                    localId = localId,
+                    kind = "sticker",
+                    filePath = sticker.filePath,
+                    mimeType = "image/webp",
+                    fileName = "stiker.webp",
+                    caption = "",
+                    thumbPath = "",
+                    durationSecs = 0
+                )
+            }
+        }
+    }
+
+    fun toggleFavoriteSticker(
+        stickerId: String,
+        srcFilePath: String,
+        meta: StickerMeta,
+        isAnimated: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = stickerDao.getById(stickerId)
+            if (existing != null) {
+                stickerDao.deleteById(stickerId)
+                WhisperEngineHub.setStatusNotice("Stiker dihapus dari favorit")
+                return@launch
+            }
+            val savedPath = MediaFiles.copyStickerToLibrary(app, srcFilePath, stickerId)
+            if (savedPath == null) {
+                WhisperEngineHub.setStatusNotice("Gagal menyimpan stiker ke favorit")
+                return@launch
+            }
+            val readMeta = if (meta.packName.isBlank() && meta.author.isBlank()) {
+                StickerMetadata.readFromFile(savedPath)
+            } else {
+                meta
+            }
+            stickerDao.upsert(
+                StickerEntity(
+                    id = stickerId,
+                    filePath = savedPath,
+                    packId = readMeta.packId,
+                    packName = readMeta.packName.ifBlank { "Favorit Whisper" },
+                    author = readMeta.author.ifBlank { "Tidak diketahui" },
+                    emojis = readMeta.emojiSummary,
+                    isAnimated = isAnimated,
+                    isCustom = false,
+                    createdAtMs = System.currentTimeMillis()
+                )
+            )
+            WhisperEngineHub.setStatusNotice("Stiker ditambahkan ke favorit")
+        }
+    }
+
+    fun removeFavoriteSticker(stickerId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            stickerDao.deleteById(stickerId)
+            WhisperEngineHub.setStatusNotice("Stiker dihapus dari favorit")
+        }
+    }
+
+    fun createCustomSticker(
+        context: Context,
+        uri: Uri,
+        cropSquare: Boolean,
+        packName: String,
+        author: String,
+        emojisText: String,
+        sendToChatJid: String?
+    ) {
+        val stickerId = "stk-${UUID.randomUUID()}"
+        val emojisList = emojisText
+            .split(" ", ",", ";")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val meta = StickerMeta(
+            packId = "whisper-custom",
+            packName = packName.trim().ifBlank { "Stiker Whisper" },
+            author = author.trim().ifBlank { WhisperEngineHub.state.value.selfName.ifBlank { "Whisper" } },
+            emojis = emojisList
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedPath = MediaFiles.createCustomStickerWebp(
+                context = context,
+                uri = uri,
+                stickerId = stickerId,
+                cropSquare = cropSquare,
+                meta = meta
+            )
+            if (savedPath == null) {
+                WhisperEngineHub.setStatusNotice("Gagal membuat stiker")
+                return@launch
+            }
+            val entity = StickerEntity(
+                id = stickerId,
+                filePath = savedPath,
+                packId = meta.packId,
+                packName = meta.packName,
+                author = meta.author,
+                emojis = meta.emojiSummary,
+                isAnimated = false,
+                isCustom = true,
+                createdAtMs = System.currentTimeMillis()
+            )
+            stickerDao.upsert(entity)
+            if (!sendToChatJid.isNullOrBlank()) {
+                sendSavedSticker(sendToChatJid, entity)
+            } else {
+                WhisperEngineHub.setStatusNotice("Stiker disimpan ke Favorit")
+            }
         }
     }
 
@@ -542,7 +752,15 @@ class WhisperViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             messageDao.updateStatus(message.id, "pending")
             if (message.kind == "text") {
-                WhisperNative.nativeSendText(message.chatJid, message.id, message.body)
+                WhisperNative.nativeSendText(
+                    chatJid = message.chatJid,
+                    localId = message.id,
+                    text = message.body,
+                    quotedId = message.quotedId,
+                    quotedSender = message.quotedSenderJid,
+                    quotedText = message.quotedBody,
+                    mentionedJidsJson = message.mentionedJidsJson
+                )
             } else if (message.mediaLocalPath.isNotBlank()) {
                 val meta = runCatching { JSONObject(message.mediaMetaJson) }.getOrNull()
                 WhisperNative.nativeSendMedia(

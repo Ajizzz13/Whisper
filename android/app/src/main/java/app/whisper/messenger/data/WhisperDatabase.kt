@@ -86,7 +86,28 @@ data class MessageEntity(
     val timestampMs: Long,
     val status: String,
     val mediaMetaJson: String = "",
-    val mediaLocalPath: String = ""
+    val mediaLocalPath: String = "",
+    val quotedId: String = "",
+    val quotedSenderJid: String = "",
+    val quotedSenderName: String = "",
+    val quotedBody: String = "",
+    val mentionedJidsJson: String = ""
+)
+
+@Entity(
+    tableName = "stickers",
+    indices = [Index(value = ["createdAtMs"])]
+)
+data class StickerEntity(
+    @PrimaryKey val id: String,
+    val filePath: String,
+    val packId: String = "",
+    val packName: String = "",
+    val author: String = "",
+    val emojis: String = "",
+    val isAnimated: Boolean = false,
+    val isCustom: Boolean = false,
+    val createdAtMs: Long = 0L
 )
 
 @Entity(
@@ -255,15 +276,37 @@ interface StoryDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface StickerDao {
+    @Query("SELECT * FROM stickers ORDER BY createdAtMs DESC")
+    fun observeAll(): Flow<List<StickerEntity>>
+
+    @Query("SELECT * FROM stickers WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): StickerEntity?
+
+    @Query("SELECT * FROM stickers WHERE filePath = :filePath LIMIT 1")
+    suspend fun getByFilePath(filePath: String): StickerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(sticker: StickerEntity)
+
+    @Query("DELETE FROM stickers WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM stickers")
+    suspend fun clearAll()
+}
+
 @Database(
     entities = [
         ChatEntity::class,
         ContactEntity::class,
         LidPnEntity::class,
         MessageEntity::class,
-        StoryEntity::class
+        StoryEntity::class,
+        StickerEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class WhisperDatabase : RoomDatabase() {
@@ -272,6 +315,7 @@ abstract class WhisperDatabase : RoomDatabase() {
     abstract fun lidPnDao(): LidPnDao
     abstract fun messageDao(): MessageDao
     abstract fun storyDao(): StoryDao
+    abstract fun stickerDao(): StickerDao
 
     companion object {
         @Volatile
@@ -284,6 +328,32 @@ abstract class WhisperDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN quotedId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN quotedSenderJid TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN quotedSenderName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN quotedBody TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN mentionedJidsJson TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS stickers (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        filePath TEXT NOT NULL,
+                        packId TEXT NOT NULL DEFAULT '',
+                        packName TEXT NOT NULL DEFAULT '',
+                        author TEXT NOT NULL DEFAULT '',
+                        emojis TEXT NOT NULL DEFAULT '',
+                        isAnimated INTEGER NOT NULL DEFAULT 0,
+                        isCustom INTEGER NOT NULL DEFAULT 0,
+                        createdAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_stickers_createdAtMs ON stickers(createdAtMs)")
+            }
+        }
+
         fun getInstance(context: Context): WhisperDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -291,7 +361,7 @@ abstract class WhisperDatabase : RoomDatabase() {
                     WhisperDatabase::class.java,
                     "whisper_local.db"
                 )
-                    .addMigrations(MIGRATION_3_4)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

@@ -1,17 +1,14 @@
 package app.whisper.messenger.service
 
-import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import app.whisper.messenger.MainActivity
@@ -61,6 +58,12 @@ enum class ConnectionPhase {
     ERROR
 }
 
+data class ChatPresenceInfo(
+    val activity: String,
+    val senderJid: String,
+    val updatedAtMs: Long
+)
+
 data class EngineUiState(
     val phase: ConnectionPhase = ConnectionPhase.INITIALIZING,
     val statusMessage: String = "Menyiapkan core Whisper",
@@ -71,7 +74,7 @@ data class EngineUiState(
     val selfPn: String? = null,
     val selfName: String = "",
     val historySyncing: Boolean = false,
-    val presenceByChat: Map<String, String> = emptyMap(),
+    val presenceByChat: Map<String, ChatPresenceInfo> = emptyMap(),
     val activeChatJid: String? = null,
     val downloadingMediaIds: Set<String> = emptySet(),
     val mediaErrors: Map<String, String> = emptyMap(),
@@ -114,11 +117,13 @@ object WhisperEngineHub {
 
 private const val AUTO_DOWNLOAD_MAX_BYTES = 5L * 1024L * 1024L
 private const val STORY_TTL_MS = 24L * 60L * 60L * 1000L
+private const val PRESENCE_TTL_MS = 10_000L
 
 class WhisperService : Service(), WhisperCallback {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestedAvatars = ConcurrentHashMap.newKeySet<String>()
     private val requestedLids = ConcurrentHashMap.newKeySet<String>()
+    private val presenceExpiryJobs = ConcurrentHashMap<String, Job>()
     private var started = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -128,7 +133,7 @@ class WhisperService : Service(), WhisperCallback {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundCompat("Menghubungkan WhatsApp")
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(SYNC_NOTIFICATION_ID) }
         registerNetworkMonitor()
     }
 
@@ -171,7 +176,6 @@ class WhisperService : Service(), WhisperCallback {
                             it
                         }
                     }
-                    updateForegroundNotification("Menunggu jaringan")
                 }
             }
         }
@@ -190,7 +194,6 @@ class WhisperService : Service(), WhisperCallback {
         when (intent?.action) {
             ACTION_STOP -> {
                 WhisperNative.nativeShutdown()
-                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -221,7 +224,6 @@ class WhisperService : Service(), WhisperCallback {
                         statusMessage = "Library libwhisper_core.so tidak ditemukan di APK ini."
                     )
                 }
-                updateForegroundNotification("Gagal memuat core")
                 return@launch
             }
 
@@ -234,7 +236,6 @@ class WhisperService : Service(), WhisperCallback {
                         statusMessage = "Gagal menginisialisasi sesi whatsapp-rust."
                     )
                 }
-                updateForegroundNotification("Koneksi gagal")
             }
         }
     }
@@ -324,17 +325,18 @@ class WhisperService : Service(), WhisperCallback {
                         WhisperEngineHub.updateState {
                             it.copy(phase = ConnectionPhase.CONNECTING, statusMessage = event.message)
                         }
-                        updateForegroundNotification("Menghubungkan")
                     }
                     "disconnected" -> {
+                        presenceExpiryJobs.values.forEach { it.cancel() }
+                        presenceExpiryJobs.clear()
                         WhisperEngineHub.updateState {
                             it.copy(
                                 phase = ConnectionPhase.DISCONNECTED,
                                 statusMessage = event.message,
-                                historySyncing = false
+                                historySyncing = false,
+                                presenceByChat = emptyMap()
                             )
                         }
-                        updateForegroundNotification("Terputus, mencoba ulang")
                     }
                 }
             }
@@ -346,7 +348,6 @@ class WhisperService : Service(), WhisperCallback {
                         statusMessage = "Pindai kode QR dari WhatsApp utama"
                     )
                 }
-                updateForegroundNotification("Menunggu penautan perangkat")
             }
             is WhisperEvent.PairCode -> {
                 WhisperEngineHub.updateState {
@@ -392,7 +393,6 @@ class WhisperService : Service(), WhisperCallback {
                         statusMessage = "Terhubung"
                     )
                 }
-                updateForegroundNotification("Terhubung")
                 storyDao.deleteOlderThan(System.currentTimeMillis() - STORY_TTL_MS)
                 if (DeviceContactsLoader.hasPermission(this)) {
                     syncDeviceContactsIntoDb(contactDao, chatDao, lidPnDao)
@@ -403,11 +403,14 @@ class WhisperService : Service(), WhisperCallback {
             is WhisperEvent.LoggedOut -> {
                 requestedAvatars.clear()
                 requestedLids.clear()
+                presenceExpiryJobs.values.forEach { it.cancel() }
+                presenceExpiryJobs.clear()
                 chatDao.clearAll()
                 contactDao.clearAll()
                 lidPnDao.clearAll()
                 messageDao.clearAll()
                 storyDao.clearAll()
+                app.database.stickerDao().clearAll()
                 File(filesDir, "wa_session/whatsapp.db").delete()
                 WhisperEngineHub.updateState {
                     EngineUiState(
@@ -415,7 +418,6 @@ class WhisperService : Service(), WhisperCallback {
                         statusMessage = "Sesi keluar. Tautkan kembali perangkat ini."
                     )
                 }
-                updateForegroundNotification("Sesi keluar")
             }
             is WhisperEvent.LidPnMap -> {
                 if (event.items.isNotEmpty()) {
@@ -445,6 +447,26 @@ class WhisperService : Service(), WhisperCallback {
                     )
                 }
 
+                if (!event.isFromMe) {
+                    clearPresenceForChatIfSenderMatches(event.chatJid, event.senderJid, event.senderPn)
+                }
+
+                val quotedSenderResolved = if (event.quotedId.isNotBlank() && event.quotedSenderJid.isNotBlank()) {
+                    val selfPn = WhisperEngineHub.state.value.selfPn.orEmpty()
+                    if (selfPn.isNotBlank() && bareJid(event.quotedSenderJid) == bareJid(selfPn)) {
+                        "Anda"
+                    } else {
+                        ContactResolver.resolveDisplayName(
+                            rawJid = event.quotedSenderJid,
+                            fallbackPushName = "",
+                            contactsByJid = contactsByJid,
+                            lidToPn = lidToPn
+                        )
+                    }
+                } else {
+                    ""
+                }
+
                 val existingMsg = messageDao.getById(event.id)
                 messageDao.upsert(
                     MessageEntity(
@@ -458,7 +480,12 @@ class WhisperService : Service(), WhisperCallback {
                         timestampMs = event.timestampMs,
                         status = status,
                         mediaMetaJson = event.mediaMeta,
-                        mediaLocalPath = existingMsg?.mediaLocalPath.orEmpty()
+                        mediaLocalPath = existingMsg?.mediaLocalPath.orEmpty(),
+                        quotedId = event.quotedId,
+                        quotedSenderJid = event.quotedSenderJid,
+                        quotedSenderName = quotedSenderResolved,
+                        quotedBody = event.quotedBody,
+                        mentionedJidsJson = event.mentionedJidsJson
                     )
                 )
 
@@ -943,14 +970,40 @@ class WhisperService : Service(), WhisperCallback {
                 }
             }
             is WhisperEvent.Presence -> {
-                WhisperEngineHub.updateState { current ->
-                    val next = current.presenceByChat.toMutableMap()
-                    if (event.activity == "idle") {
-                        next.remove(event.chatJid)
-                    } else {
-                        next[event.chatJid] = event.activity
+                val chatJid = event.chatJid
+                if (chatJid.isBlank()) return
+                presenceExpiryJobs.remove(chatJid)?.cancel()
+                if (event.activity == "idle" || event.activity.isBlank()) {
+                    WhisperEngineHub.updateState { current ->
+                        if (chatJid !in current.presenceByChat) current
+                        else current.copy(presenceByChat = current.presenceByChat - chatJid)
                     }
-                    current.copy(presenceByChat = next)
+                } else {
+                    val stamp = System.currentTimeMillis()
+                    val senderJid = event.senderJid.ifBlank { chatJid }
+                    val info = ChatPresenceInfo(
+                        activity = event.activity,
+                        senderJid = senderJid,
+                        updatedAtMs = stamp
+                    )
+                    WhisperEngineHub.updateState { current ->
+                        current.copy(presenceByChat = current.presenceByChat + (chatJid to info))
+                    }
+                    if (senderJid.endsWith("@lid")) {
+                        requestLidResolveOnce(senderJid)
+                    }
+                    presenceExpiryJobs[chatJid] = scope.launch {
+                        delay(PRESENCE_TTL_MS)
+                        WhisperEngineHub.updateState { current ->
+                            val cur = current.presenceByChat[chatJid]
+                            if (cur != null && cur.updatedAtMs == stamp) {
+                                current.copy(presenceByChat = current.presenceByChat - chatJid)
+                            } else {
+                                current
+                            }
+                        }
+                        presenceExpiryJobs.remove(chatJid)
+                    }
                 }
             }
             WhisperEvent.HistorySync -> {
@@ -960,7 +1013,22 @@ class WhisperService : Service(), WhisperCallback {
                 WhisperEngineHub.updateState {
                     it.copy(phase = ConnectionPhase.ERROR, statusMessage = event.message)
                 }
-                updateForegroundNotification("Kesalahan koneksi")
+            }
+        }
+    }
+
+    private fun clearPresenceForChatIfSenderMatches(chatJid: String, senderJid: String, senderPn: String) {
+        val current = WhisperEngineHub.state.value.presenceByChat[chatJid] ?: return
+        val curSender = bareJid(current.senderJid)
+        val matches = curSender.isBlank() ||
+            curSender == bareJid(chatJid) ||
+            curSender == bareJid(senderJid) ||
+            (senderPn.isNotBlank() && curSender == bareJid(senderPn))
+        if (matches) {
+            presenceExpiryJobs.remove(chatJid)?.cancel()
+            WhisperEngineHub.updateState { state ->
+                if (chatJid !in state.presenceByChat) state
+                else state.copy(presenceByChat = state.presenceByChat - chatJid)
             }
         }
     }
@@ -985,45 +1053,6 @@ class WhisperService : Service(), WhisperCallback {
         reconcileDirectChatNames(chatDao, contactDao, lidPnDao)
     }
 
-    private fun startForegroundCompat(text: String) {
-        val notification = buildSyncNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                SYNC_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(SYNC_NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun updateForegroundNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(SYNC_NOTIFICATION_ID, buildSyncNotification(text))
-    }
-
-    private fun buildSyncNotification(text: String): Notification {
-        val intent = Intent(this, MainActivity::class.java)
-        val pending = PendingIntent.getActivity(
-            this,
-            0,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        return NotificationCompat.Builder(this, WhisperApp.CHANNEL_SYNC)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
-            .setOngoing(true)
-            .setSilent(true)
-            .setShowWhen(false)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setContentIntent(pending)
-            .build()
-    }
-
     private fun postMessageNotification(chatJid: String, title: String, body: String) {
         val intent = Intent(this, MainActivity::class.java).apply {
             putExtra(EXTRA_CHAT_JID, chatJid)
@@ -1036,6 +1065,7 @@ class WhisperService : Service(), WhisperCallback {
         )
         val notification = NotificationCompat.Builder(this, WhisperApp.CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setColor(0xFF008069.toInt())
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
@@ -1047,6 +1077,8 @@ class WhisperService : Service(), WhisperCallback {
 
     override fun onDestroy() {
         reconnectJob?.cancel()
+        presenceExpiryJobs.values.forEach { it.cancel() }
+        presenceExpiryJobs.clear()
         networkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }
@@ -1065,14 +1097,14 @@ class WhisperService : Service(), WhisperCallback {
             val intent = Intent(context, WhisperService::class.java).apply {
                 action = ACTION_START
             }
-            context.startForegroundService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun restart(context: Context) {
             val intent = Intent(context, WhisperService::class.java).apply {
                 action = ACTION_RESTART
             }
-            context.startForegroundService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }

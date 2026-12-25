@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity() {
             val selectedJid by viewModel.selectedChatJid.collectAsStateWithLifecycle()
             val openingUnreadByChat by viewModel.openingUnreadByChat.collectAsStateWithLifecycle()
             val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
+            val stickers by viewModel.stickers.collectAsStateWithLifecycle()
 
             val contactsByJid = remember(contacts) { contacts.associateBy { it.jid } }
 
@@ -184,6 +185,7 @@ class MainActivity : ComponentActivity() {
                                 presence = engine.presenceByChat[jid],
                                 connectionPhase = engine.phase,
                                 messages = if (selectedJid == jid) messages else chatMessages.value,
+                                stickers = stickers,
                                 initialScrollMessageId = activeChat?.lastScrollMessageId.orEmpty(),
                                 initialScrollOffsetPx = activeChat?.lastScrollOffsetPx ?: 0,
                                 initialUnreadCount = openingUnreadByChat[jid] ?: 0,
@@ -199,9 +201,28 @@ class MainActivity : ComponentActivity() {
                                 onSaveScrollPosition = { messageId, offsetPx ->
                                     viewModel.saveChatScrollPosition(jid, messageId, offsetPx)
                                 },
-                                onSend = { text -> viewModel.sendMessage(jid, text) },
+                                onSend = { text, quoted, quotedSenderLabel, mentionedJids ->
+                                    viewModel.sendMessage(jid, text, quoted, quotedSenderLabel, mentionedJids)
+                                },
                                 onSendMedia = { uri, kind, caption ->
                                     viewModel.sendMedia(this@MainActivity, jid, uri, kind, caption)
+                                },
+                                onSendSticker = { sticker ->
+                                    viewModel.sendSavedSticker(jid, sticker)
+                                },
+                                onToggleFavoriteSticker = { stickerId, filePath, meta, isAnimated ->
+                                    viewModel.toggleFavoriteSticker(stickerId, filePath, meta, isAnimated)
+                                },
+                                onCreateCustomSticker = { uri, cropSquare, packName, author, emojisText, sendNow ->
+                                    viewModel.createCustomSticker(
+                                        context = this@MainActivity,
+                                        uri = uri,
+                                        cropSquare = cropSquare,
+                                        packName = packName,
+                                        author = author,
+                                        emojisText = emojisText,
+                                        sendToChatJid = if (sendNow) jid else null
+                                    )
                                 },
                                 onDownloadMedia = viewModel::downloadMessageMedia,
                                 onRetryMessage = viewModel::retryMessage
@@ -218,6 +239,7 @@ class MainActivity : ComponentActivity() {
                                 contactsByJid = contactsByJid,
                                 lidToPn = lidToPn,
                                 stories = stories,
+                                stickers = stickers,
                                 hasContactsPermission = hasContactsPermission,
                                 syncingMetadata = syncingMetadata,
                                 themeMode = themeMode,
@@ -234,6 +256,18 @@ class MainActivity : ComponentActivity() {
                                 onMarkStoryViewed = viewModel::markStoryViewed,
                                 onSendStatusText = viewModel::sendStatusText,
                                 onClearStatusNotice = viewModel::clearStatusNotice,
+                                onRemoveFavoriteSticker = viewModel::removeFavoriteSticker,
+                                onCreateCustomSticker = { uri, cropSquare, packName, author, emojisText ->
+                                    viewModel.createCustomSticker(
+                                        context = this@MainActivity,
+                                        uri = uri,
+                                        cropSquare = cropSquare,
+                                        packName = packName,
+                                        author = author,
+                                        emojisText = emojisText,
+                                        sendToChatJid = null
+                                    )
+                                },
                                 onThemeChange = viewModel::setThemeMode,
                                 onReconnect = viewModel::restartService,
                                 onLogout = viewModel::logout
