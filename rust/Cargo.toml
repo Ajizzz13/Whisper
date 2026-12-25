@@ -1,0 +1,51 @@
+[package]
+name = "whisper_core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[lib]
+name = "whisper_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Disable default `signal` feature so Android library builds do not install Unix signal handlers.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", branch = "main", default-features = false, features = [
+    "sqlite-storage",
+    "sqlite-storage-bundled",
+    "tokio-transport",
+    "tokio-runtime",
+    "ureq-client",
+    "tokio-native",
+    "ring",
+] }
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "abort"
+
+[profile.ci]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = "symbols"
+
+[profile.release.package.libsqlite3-sys]
+opt-level = "z"
+
+[profile.release.package.diesel]
+opt-level = "z"
+
+[profile.release.package.whatsapp-rust-sqlite-storage]
+opt-level = "z"
